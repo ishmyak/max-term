@@ -1,0 +1,107 @@
+import asyncio
+from io import StringIO
+import os
+from pathlib import Path
+import select
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import unittest
+from unittest.mock import MagicMock, patch
+
+from prompt_toolkit.input import create_pipe_input
+
+from max_term.image_preview import main, scroll_image, wait_for_close
+
+
+class CImagePreviewTests(unittest.IsolatedAsyncioTestCase):
+	async def test_left_release_closes_but_wheel_motion_and_other_buttons_do_not(self):
+		with create_pipe_input() as input:
+			output = StringIO()
+			onScroll = MagicMock()
+			task = asyncio.create_task(asyncio.to_thread(wait_for_close, input, output, onScroll))
+			try:
+				for attempt in range(100):
+					if "\x1b[?1006h" in output.getvalue():
+						break
+					await asyncio.sleep(0.005)
+				self.assertIn("\x1b[?1006h", output.getvalue())
+				input.send_text("\x1b[I\x1b[O\x1b[<0;5;5m")
+				await asyncio.sleep(0.05)
+				self.assertFalse(task.done(), "Focus reports or opening-click release closed the preview")
+				input.send_text("\x1b[<64;5;5M\x1b[<65;5;5M\x1b[<32;5;5M\x1b[<2;5;5m\x1b[<0;5;5M")
+				await asyncio.sleep(0.05)
+				self.assertFalse(task.done())
+				self.assertEqual([call.args[0] for call in onScroll.call_args_list], ["3-", "3+"])
+				input.send_text("\x1b[<0;5;5m")
+				await asyncio.wait_for(asyncio.shield(task), 1)
+				self.assertTrue(output.getvalue().endswith("\x1b[?1000l\x1b[?1006l"))
+			finally:
+				input.send_text("q")
+				await asyncio.wait_for(asyncio.shield(task), 1)
+
+	async def test_keyboard_including_escape_closes_and_restores_mouse_modes(self):
+		for key in ("q", "\x1b"):
+			with self.subTest(key=key), create_pipe_input() as input:
+				output = StringIO()
+				input.send_text(key)
+				await asyncio.wait_for(asyncio.to_thread(wait_for_close, input, output), 1)
+				self.assertTrue(output.getvalue().endswith("\x1b[?1000l\x1b[?1006l"))
+
+	def test_failed_image_render_does_not_wait_and_path_is_separate_argument(self):
+		with patch("max_term.image_preview.sys.argv", ["preview", "image '; touch unwanted.png"]), patch("max_term.image_preview.subprocess.run") as run, patch("max_term.image_preview.create_input") as create:
+			run.return_value.returncode = 2
+			run.return_value.stderr = b"invalid image"
+			self.assertEqual(main(), 2)
+			run.assert_called_once_with(["kitten", "icat", "--stdin=no", "image '; touch unwanted.png"], stderr=subprocess.PIPE)
+			create.assert_not_called()
+
+	def test_real_preview_process_keeps_tty_open_until_a_new_click(self):
+		with tempfile.TemporaryDirectory() as directory:
+			# Only image rendering is replaced; launch the actual preview entry point.
+			pKitten = Path(directory) / "kitten"
+			pKitten.write_text('#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$MAX_TERM_PREVIEW_LOG"\nprintf \'preview-rendered\\n\'\n')
+			pKitten.chmod(0o700)
+			master, slave = os.openpty()
+			originalMode = termios.tcgetattr(slave)
+			process = None
+			try:
+				pLog = Path(directory) / "commands.log"
+				environment = dict(os.environ, PATH=directory + os.pathsep + os.environ.get("PATH", ""), PYTHONDONTWRITEBYTECODE="1", KITTY_WINDOW_ID="17", MAX_TERM_PREVIEW_LOG=str(pLog))
+				process = subprocess.Popen([sys.executable, "-m", "max_term.image_preview", "sample.png"], stdin=slave, stdout=slave, stderr=slave, cwd=Path(__file__).resolve().parents[1], env=environment)
+				data = b""
+				deadline = time.monotonic() + 3
+				while b"\x1b[?1006h" not in data and time.monotonic() < deadline:
+					if select.select([master], [], [], 0.05)[0]:
+						data += os.read(master, 65536)
+					if process.poll() is not None:
+						break
+				self.assertIn(b"preview-rendered", data)
+				self.assertIn(b"\x1b[?1006h", data, data.decode(errors="replace"))
+				os.write(master, b"\x1b[I\x1b[<0;5;5m")
+				with self.assertRaises(subprocess.TimeoutExpired):
+					process.wait(timeout=0.15)
+				self.assertIn("@ scroll-window --no-response --match id:17 start", pLog.read_text())
+				os.write(master, b"\x1b[<65;5;5M\x1b[<64;5;5M")
+				deadline = time.monotonic() + 2
+				while "id:17 3-" not in pLog.read_text() and time.monotonic() < deadline:
+					time.sleep(0.01)
+				self.assertIn("@ scroll-window --no-response --match id:17 3+", pLog.read_text())
+				self.assertIn("@ scroll-window --no-response --match id:17 3-", pLog.read_text())
+				self.assertIsNone(process.poll())
+				os.write(master, b"\x1b[<0;5;5M\x1b[<0;5;5m")
+				self.assertEqual(process.wait(timeout=2), 0)
+				self.assertEqual(termios.tcgetattr(slave), originalMode)
+			finally:
+				if process is not None and process.poll() is None:
+					process.kill()
+					process.wait()
+				os.close(master)
+				os.close(slave)
+
+	def test_scroll_is_addressed_to_preview_window_without_reading_keyboard(self):
+		with patch.dict("max_term.image_preview.os.environ", {"KITTY_WINDOW_ID": "17"}), patch("max_term.image_preview.subprocess.run") as run:
+			scroll_image("3+")
+			run.assert_called_once_with(["kitten", "@", "scroll-window", "--no-response", "--match", "id:17", "3+"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=5)

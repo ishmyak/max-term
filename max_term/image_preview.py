@@ -1,0 +1,91 @@
+import os
+import logging
+import re
+import select
+import subprocess
+import sys
+
+from prompt_toolkit.input import create_input
+from prompt_toolkit.input.vt100_parser import Vt100Parser
+from prompt_toolkit.keys import Keys
+
+from .logging_setup import configure_logging, close_logging
+
+
+class CPreviewInputParser(Vt100Parser):
+	def _get_match(self, prefix):
+		if prefix in ("\x1b[I", "\x1b[O"):
+			return Keys.Ignore
+		return super()._get_match(prefix)
+
+
+def scroll_image(sAmount):
+	args = ["kitten", "@", "scroll-window", "--no-response"]
+	sWindowId = os.environ.get("KITTY_WINDOW_ID", "")
+	if sWindowId.isdigit():
+		args.extend(["--match", "id:" + sWindowId])
+	args.append(sAmount)
+	subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+		stderr=subprocess.PIPE, check=True, timeout=5)
+
+
+def wait_for_close(input, output, onScroll=None):
+	# An overlay can inherit focus reports from the parent terminal window.
+	input.vt100_parser = CPreviewInputParser(input.vt100_parser.feed_key_callback)
+	bLeftPressed = False
+	with input.raw_mode():
+		try:
+			output.write("\x1b[?1000h\x1b[?1006h")
+			output.flush()
+			while not input.closed:
+				bReady = select.select([input.fileno()], [], [], 0.1)[0]
+				keys = input.read_keys() if bReady else input.flush_keys()
+				for key in keys:
+					if key.key == Keys.Vt100MouseEvent:
+						wheel = re.fullmatch(r"\x1b\[<(64|65);[0-9]+;[0-9]+M", key.data)
+						if wheel and onScroll:
+							onScroll("3-" if wheel.group(1) == "64" else "3+")
+						match = re.fullmatch(r"\x1b\[<0;[0-9]+;[0-9]+([Mm])", key.data)
+						if match:
+							if match.group(1) == "M":
+								bLeftPressed = True
+							elif bLeftPressed:
+								return
+					elif key.key not in (Keys.CPRResponse, Keys.Ignore):
+						return
+		finally:
+			output.write("\x1b[?1000l\x1b[?1006l")
+			output.flush()
+
+
+def show_image():
+	result = subprocess.run(["kitten", "icat", "--stdin=no", sys.argv[1]], stderr=subprocess.PIPE)
+	if result.returncode:
+		logging.getLogger(__name__).error("kitten icat: код=%s stderr=%s", result.returncode, result.stderr.decode("utf-8", errors="replace"))
+		return result.returncode
+	scroll_image("start")
+	input = create_input()
+	try:
+		wait_for_close(input, sys.stdout, scroll_image)
+	finally:
+		input.close()
+	return 0
+
+
+def main():
+	bLogging = False
+	try:
+		if os.environ.get("MAX_TERM_LOG_DIR"):
+			configure_logging(os.environ["MAX_TERM_LOG_DIR"])
+			bLogging = True
+		return show_image()
+	except Exception:
+		logging.getLogger(__name__).exception("Ошибка просмотра изображения")
+		return 1
+	finally:
+		if bLogging:
+			close_logging()
+
+
+if __name__ == "__main__":
+	sys.exit(main())

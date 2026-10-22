@@ -1,0 +1,757 @@
+import asyncio
+import base64
+from pathlib import Path
+import tempfile
+from datetime import datetime
+from io import StringIO
+import unittest
+from unittest.mock import AsyncMock, MagicMock
+
+from prompt_toolkit.data_structures import Point, Size
+from prompt_toolkit.application.current import set_app
+from prompt_toolkit.input import DummyInput, create_pipe_input
+from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.output.vt100 import Vt100_Output
+from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
+
+from max_term.model import CDemoBackend, CImage, CMessage, format_message, safe_text
+from max_term.tui import CTerminal
+from max_term.thumbnails import CThumbnailRenderer
+
+
+class CTerminalTests(unittest.IsolatedAsyncioTestCase):
+	async def asyncSetUp(self):
+		self.backend = CDemoBackend()
+		self.terminal = CTerminal(self.backend, "test", input=DummyInput(), output=DummyOutput())
+		await self.backend.connect(self.terminal.receive)
+		await self.terminal.refresh_chats()
+
+	async def test_incoming_chat_order_uses_arrival_and_preserves_identity_after_history_eviction(self):
+		from max_term.model import CChat
+		self.terminal.chats = {key: CChat(key, f"Команда {key}") for key in (1, 2, 3)}
+		await self.terminal.open_chat(1)
+		self.terminal.composer.text = "Черновик"
+		self.terminal.search.text = "команда"
+		self.terminal.nHighlighted = 1
+		old = CMessage("old", 3, "Иван", "Поздняя дата", 900000)
+		new = CMessage("new", 2, "Пётр", "Ранняя дата", 1)
+		await self.terminal.receive(old)
+		await self.terminal.receive(new)
+		self.assertEqual(list(self.terminal.chats), [2, 3, 1])
+		self.assertEqual(self.terminal.visible_chats()[self.terminal.nHighlighted].id, 2)
+		self.assertEqual((self.terminal.chatId, self.terminal.composer.text, self.terminal.search.text), (1, "Черновик", "команда"))
+		# Duplicate delivery, reaction updates, own messages and history never promote.
+		await self.terminal.receive(old)
+		old.reactions = {"👍": 2}
+		await self.terminal.receive(old)
+		await self.terminal.receive(CMessage("own", 1, "Вы", "Ответ"))
+		self.terminal.remember(3, [CMessage(str(index), 3, "Иван", "История", 1000000 + index) for index in range(501)])
+		self.assertEqual(len(self.terminal.messages[3]), 500)
+		self.assertNotIn("old", self.terminal.messages[3])
+		self.assertIn((3, "old"), self.terminal.seenMessages)
+		await self.terminal.receive(old)
+		self.assertEqual(list(self.terminal.chats), [2, 3, 1])
+		self.assertEqual(self.terminal.unread[3], 1)
+		self.assertEqual(self.terminal.visible_chats()[self.terminal.nHighlighted].id, 2)
+		self.assertEqual(self.terminal.composer.text, "Черновик")
+		self.terminal.remember(3, [CMessage(f"more-{index}", 3, "Иван", "История") for index in range(2100)])
+		self.assertEqual(len(self.terminal.seenMessages), 2000)
+		self.assertEqual(len(self.terminal.messages[3]), 500)
+		# An arrival outside the current filter keeps the highlighted visible chat.
+		await self.terminal.receive(CMessage("hidden", 4, "Иван", "Другой чат"))
+		self.assertEqual(self.terminal.visible_chats()[self.terminal.nHighlighted].id, 2)
+		self.assertEqual(self.terminal.search.text, "команда")
+
+	async def test_send_requires_loaded_chat(self):
+		self.terminal.composer.text = "Не отправляй"
+		await self.terminal.send_message()
+		self.assertEqual(len(self.backend.messages), 2)
+		self.assertEqual(self.terminal.composer.text, "Не отправляй")
+
+	async def test_selected_chat_send_and_multiline(self):
+		await self.terminal.open_chat(2)
+		self.terminal.composer.text = "/это текст\nвторая строка"
+		await self.terminal.send_message()
+		self.assertEqual(self.backend.messages[-1].chatId, 2)
+		self.assertEqual(self.backend.messages[-1].text, "/это текст\nвторая строка")
+		self.assertEqual(self.terminal.composer.text, "")
+		self.assertIn("вторая строка", self.terminal.history.text)
+
+	async def test_history_has_one_blank_line_between_messages(self):
+		await self.terminal.open_chat(1)
+		await self.terminal.receive(CMessage("new", 1, "Иван", "Ответ"))
+		self.assertIn("\n\n--:-- Иван: Ответ", self.terminal.history.text)
+		self.assertNotIn("[❤ 👍 👎 😂]", self.terminal.history.text)
+		self.assertNotIn("\n\n\n", self.terminal.history.text)
+		self.assertEqual(self.terminal.history.document.line_count, 3)
+
+	async def test_image_picker_opens_only_current_chat_images(self):
+		await self.terminal.open_chat(1)
+		first = CImage("https://cdn.example/first.png")
+		second = CImage("https://cdn.example/second.png")
+		await self.terminal.receive(CMessage("photo1", 1, "Иван", "Подпись", 1000, [first, second]))
+		await self.terminal.receive(CMessage("photo2", 2, "Пётр", "Другой чат", 2000, [CImage("https://cdn.example/other.png")]))
+		self.terminal.composer.text = "Черновик"
+		self.terminal.show_image_picker()
+		self.assertTrue(self.terminal.bImagePickerOpen)
+		self.assertEqual(len(self.terminal.imageChoices), 2)
+		self.terminal.imageViewer = MagicMock()
+		self.terminal.imageViewer.open = AsyncMock()
+		await self.terminal.open_image()
+		self.terminal.imageViewer.open.assert_awaited_once_with(second)
+		self.assertEqual(self.terminal.composer.text, "Черновик")
+		self.assertFalse(self.terminal.bImagePickerOpen)
+		self.assertIn("поверх чата", self.terminal.sStatus)
+
+	async def test_message_thumbnails_share_two_clickable_rows(self):
+		self.terminal.thumbnails = CThumbnailRenderer(self.terminal.app, AsyncMock())
+		self.terminal.nThumbnailWidth = 60
+		await self.terminal.open_chat(1)
+		first, second = CImage("https://cdn.example/first.png"), CImage("https://cdn.example/second.png")
+		await self.terminal.receive(CMessage("photo", 1, "Иван", "Подпись", 1000, [first, second]))
+		self.terminal.open_image = AsyncMock()
+		self.terminal.spawn = MagicMock(side_effect=lambda coroutine: coroutine.close())
+		self.assertEqual(len(self.terminal.thumbnailRanges), 4)
+		for nStart, nEnd, image in self.terminal.thumbnailRanges:
+			self.assertEqual(self.terminal.history.text[nStart:nEnd], " " * 16)
+			self.assertEqual(self.terminal.history.document.translate_index_to_position(nStart)[1], 6 if image is first else 23)
+			for nIndex in (nStart + 3, nEnd - 1):
+				self.assertTrue(self.terminal.click_history_image(nIndex))
+				self.terminal.open_image.assert_called_with(image)
+		positions = [self.terminal.history.document.translate_index_to_position(nStart) for nStart, _ in self.terminal.thumbnailRows]
+		self.assertEqual(positions[0][0], positions[1][0])
+		self.assertEqual(positions[1][1] - positions[0][1], 17)
+		self.terminal.nThumbnailWidth = 30
+		self.terminal.render_history()
+		positions = [self.terminal.history.document.translate_index_to_position(nStart) for nStart, _ in self.terminal.thumbnailRows]
+		self.assertEqual(positions[1][0] - positions[0][0], 2)
+		self.terminal.nThumbnailWidth = 60
+		self.terminal.render_history()
+		positions = [self.terminal.history.document.translate_index_to_position(nStart) for nStart, _ in self.terminal.thumbnailRows]
+		self.assertEqual(positions[0][0], positions[1][0])
+		await self.terminal.open_chat(2)
+		self.assertFalse(self.terminal.thumbnailRanges)
+		self.assertFalse(self.terminal.thumbnailRows)
+
+	async def test_thumbnail_gaps_follow_actual_width_and_labels_are_hidden(self):
+		self.terminal.thumbnails = CThumbnailRenderer(self.terminal.app, AsyncMock())
+		self.terminal.thumbnails.cell_size = lambda: (1, 2)
+		self.terminal.nThumbnailWidth = 60
+		await self.terminal.open_chat(1)
+		images = [CImage(f"https://cdn.example/{n}.png") for n in range(3)]
+		for nIndex, (image, size) in enumerate(zip(images, ((160, 80), (40, 160), (160, 20)))):
+			self.terminal.thumbnails.images[image.url] = (nIndex + 1, "", size[0], size[1])
+		await self.terminal.receive(CMessage("photos", 1, "Иван", "Подпись", 0, images))
+		self.assertNotIn("[Картинка", self.terminal.history.text)
+		self.assertIn("--:-- Иван: Подпись\n", self.terminal.history.text)
+		self.assertNotIn("[❤ 👍 👎 😂]", self.terminal.history.text)
+		positions = [self.terminal.history.document.translate_index_to_position(nStart) for nStart, _ in self.terminal.thumbnailRows]
+		self.assertEqual([nColumn for _, nColumn in positions], [6, 15, 17])
+		self.assertEqual(len(set(nRow for nRow, _ in positions)), 1)
+		self.terminal.open_image = AsyncMock()
+		self.terminal.spawn = MagicMock(side_effect=lambda coroutine: coroutine.close())
+		for nStart, nEnd, image in self.terminal.thumbnailRanges:
+			self.assertFalse(self.terminal.click_history_image(nStart - 1))
+			self.assertTrue(self.terminal.click_history_image(nEnd - 1))
+			self.terminal.open_image.assert_called_with(image)
+			self.assertFalse(self.terminal.click_history_image(nEnd))
+
+	async def test_history_dates_separate_days_and_do_not_repeat_within_day(self):
+		self.terminal.chatId = 1
+		def stamp(nMonth, nDay, nHour):
+			return int(datetime(2026, nMonth, nDay, nHour).timestamp() * 1000)
+		messages = [CMessage("a", 1, "Иван", "Первое", stamp(10, 20, 23)),
+			CMessage("b", 1, "Иван", "Второе", stamp(10, 20, 23)),
+			CMessage("c", 1, "Иван", "Третье", stamp(10, 21, 0)),
+			CMessage("d", 1, "Иван", "Четвёртое", stamp(11, 1, 0))]
+		self.terminal.remember(1, messages)
+		self.terminal.render_history()
+		sText = self.terminal.history.text
+		self.assertEqual(sText.count("20.10.2026"), 1)
+		self.assertEqual(sText.count("21.10.2026"), 1)
+		self.assertEqual(sText.count("01.11.2026"), 1)
+		self.assertRegex(sText, r"23:00 Иван: Первое\n\n23:00 Иван: Второе")
+		self.assertRegex(sText, r"23:00 Иван: Второе\n\n      ── 21.10.2026 ──\n\n00:00 Иван: Третье")
+
+	async def test_clipboard_image_is_staged_until_enter_and_error_keeps_draft(self):
+		await self.terminal.open_chat(1)
+		data = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aF5sAAAAASUVORK5CYII=")
+		self.terminal.clipboard.read = AsyncMock(return_value=(data, True))
+		self.backend.send = AsyncMock(side_effect=ConnectionError("offline"))
+		await self.terminal.paste_clipboard()
+		self.addCleanup(self.terminal.outgoing.close)
+		self.backend.send.assert_not_awaited()
+		self.terminal.composer.text = "Подпись"
+		image = self.terminal.attachmentDrafts[1][0]
+		with self.assertRaises(ConnectionError):
+			await self.terminal.send_message()
+		self.assertEqual(self.terminal.composer.text, "Подпись")
+		self.assertEqual(self.terminal.attachmentDrafts[1], [image])
+		self.assertTrue(image.path.is_file())
+		self.backend.send.side_effect = None
+		await self.terminal.send_message()
+		self.backend.send.assert_awaited_with(1, "Подпись", attachments=(image,))
+		self.assertFalse(self.terminal.attachmentDrafts[1])
+		self.assertEqual(self.terminal.composer.text, "")
+
+	async def test_attachment_only_send_and_per_chat_drafts(self):
+		await self.terminal.open_chat(1)
+		data = b"\x89PNG\r\n\x1a\n" + bytes(30)
+		self.terminal.stage_image(1, data=data)
+		self.addCleanup(self.terminal.outgoing.close)
+		image = self.terminal.attachmentDrafts[1][0]
+		await self.terminal.open_chat(2)
+		self.assertFalse(self.terminal.attachmentDrafts[2])
+		await self.terminal.send_message()
+		self.assertEqual(self.terminal.attachmentDrafts[1], [image])
+		await self.terminal.open_chat(1)
+		await self.terminal.send_message()
+		self.assertEqual(self.backend.messages[-1].images[0].localPath, str(image.path))
+		self.assertFalse(self.terminal.attachmentDrafts[1])
+
+	async def test_clipboard_text_and_switching_chat_during_image_read(self):
+		await self.terminal.open_chat(1)
+		self.terminal.clipboard.read = AsyncMock(return_value=("Текст".encode(), False))
+		await self.terminal.paste_clipboard()
+		self.assertEqual(self.terminal.composer.text, "Текст")
+		started, release = asyncio.Event(), asyncio.Event()
+		async def read():
+			started.set()
+			await release.wait()
+			return b"\x89PNG\r\n\x1a\n" + bytes(30), True
+		self.terminal.clipboard.read = read
+		task = asyncio.create_task(self.terminal.paste_clipboard())
+		await started.wait()
+		await self.terminal.open_chat(2)
+		release.set()
+		await task
+		self.addCleanup(self.terminal.outgoing.close)
+		self.assertEqual(len(self.terminal.attachmentDrafts[1]), 1)
+		self.assertFalse(self.terminal.attachmentDrafts[2])
+
+	async def test_chat_without_images_does_not_open_picker(self):
+		await self.terminal.open_chat(1)
+		self.terminal.show_image_picker()
+		self.assertFalse(self.terminal.bImagePickerOpen)
+		self.assertIn("картинок нет", self.terminal.sStatus)
+
+	async def test_click_targets_only_real_image_markers(self):
+		await self.terminal.open_chat(1)
+		first, second = CImage("https://cdn.example/first.png"), CImage("https://cdn.example/second.png")
+		await self.terminal.receive(CMessage("photo", 1, "Иван", "Текст [Картинка 1 · F2]\nПодпись", 1000, [first, second]))
+		self.terminal.open_image = AsyncMock()
+		self.terminal.spawn = MagicMock(side_effect=lambda coroutine: coroutine.close())
+		nCaptionMarker = self.terminal.history.text.index("[Картинка")
+		self.assertFalse(self.terminal.click_history_image(nCaptionMarker))
+		nStart, nEnd, image = self.terminal.imageRanges[1]
+		self.assertTrue(self.terminal.click_history_image(nStart + 2))
+		self.terminal.open_image.assert_called_once_with(second)
+		self.assertFalse(self.terminal.click_history_image(nEnd))
+
+	async def test_dragging_text_across_image_marker_does_not_open_it(self):
+		await self.terminal.open_chat(1)
+		await self.terminal.receive(CMessage("photo", 1, "Иван", "Подпись", 1000, [CImage("https://cdn.example/image.png")]))
+		self.terminal.spawn = MagicMock()
+		nStart = self.terminal.imageRanges[0][0]
+		nRow, nColumn = self.terminal.history.document.translate_index_to_position(nStart + 2)
+		with set_app(self.terminal.app):
+			for eventType, point in ((MouseEventType.MOUSE_DOWN, Point(0, 0)), (MouseEventType.MOUSE_MOVE, Point(nColumn, nRow)), (MouseEventType.MOUSE_UP, Point(nColumn, nRow))):
+				self.terminal.history.control.mouse_handler(MouseEvent(position=point, event_type=eventType, button=MouseButton.LEFT, modifiers=frozenset()))
+		self.terminal.spawn.assert_not_called()
+
+	async def test_image_view_failure_preserves_draft(self):
+		await self.terminal.open_chat(1)
+		await self.terminal.receive(CMessage("photo", 1, "Иван", "Фото", 1000, [CImage("https://cdn.example/image.png")]))
+		self.terminal.composer.text = "Черновик"
+		self.terminal.show_image_picker()
+		self.terminal.imageViewer = MagicMock()
+		self.terminal.imageViewer.open = AsyncMock(side_effect=RuntimeError("Remote control is disabled"))
+		with self.assertRaises(RuntimeError):
+			await self.terminal.open_image()
+		self.assertFalse(self.terminal.bOpeningImage)
+		self.assertEqual(self.terminal.composer.text, "Черновик")
+
+	async def test_failed_send_keeps_draft(self):
+		await self.terminal.open_chat(1)
+		self.terminal.composer.text = "Черновик"
+		self.backend.send = AsyncMock(side_effect=ConnectionError("offline"))
+		with self.assertRaises(ConnectionError):
+			await self.terminal.send_message()
+		self.assertEqual(self.terminal.composer.text, "Черновик")
+		self.assertFalse(self.terminal.bSending)
+
+	async def test_send_scrolls_to_end_after_reading_old_messages(self):
+		await self.terminal.open_chat(1)
+		self.terminal.history.buffer.cursor_position = 0
+		self.terminal.composer.text = "Последнее сообщение"
+		await self.terminal.send_message()
+		self.assertEqual(self.terminal.history.buffer.cursor_position, len(self.terminal.history.text))
+		self.assertTrue(self.terminal.history.text.endswith("Вы: Последнее сообщение"))
+
+	async def test_new_incoming_message_scrolls_open_chat_to_end(self):
+		await self.terminal.open_chat(1)
+		self.terminal.history.buffer.cursor_position = 0
+		await self.terminal.receive(CMessage("new", 1, "Иван", "Новое сообщение", 2000))
+		self.assertEqual(self.terminal.history.buffer.cursor_position, len(self.terminal.history.text))
+		self.assertTrue(self.terminal.history.text.endswith("Иван: Новое сообщение"))
+
+	async def test_duplicate_incoming_message_preserves_reading_position(self):
+		await self.terminal.open_chat(1)
+		message = CMessage("new", 1, "Иван", "Новое сообщение", 2000)
+		await self.terminal.receive(message)
+		self.terminal.history.buffer.cursor_position = 0
+		await self.terminal.receive(message)
+		self.assertEqual(self.terminal.history.buffer.cursor_position, 0)
+
+	def test_message_format_contains_time_and_sender_without_chat_id(self):
+		sText = format_message(CMessage("1", -100, "Вы", "Привет"))
+		self.assertEqual(sText, "--:-- Вы: Привет")
+		self.assertNotIn("[None]", format_message(CMessage("2", None, "Вы", "Привет")))
+
+	async def test_drafts_are_separate_for_each_chat(self):
+		await self.terminal.open_chat(1)
+		self.terminal.composer.text = "Первый"
+		await self.terminal.open_chat(2)
+		self.assertEqual(self.terminal.composer.text, "")
+		self.terminal.composer.text = "Второй"
+		await self.terminal.open_chat(1)
+		self.assertEqual(self.terminal.composer.text, "Первый")
+		await self.terminal.open_chat(2)
+		self.assertEqual(self.terminal.composer.text, "Второй")
+
+	async def test_background_chat_unread_does_not_mix_messages(self):
+		await self.terminal.open_chat(1)
+		message = CMessage("incoming", 2, "Иван", "Только во втором чате", 2000)
+		await self.terminal.receive(message)
+		await self.terminal.receive(message)
+		self.assertNotIn("Только во втором чате", self.terminal.history.text)
+		self.assertEqual(self.terminal.unread[2], 1)
+		await self.terminal.open_chat(2)
+		self.assertIn("Только во втором чате", self.terminal.history.text)
+		self.assertEqual(self.terminal.unread[2], 0)
+
+	async def test_late_history_keeps_current_chat_and_live_messages(self):
+		started = asyncio.Event()
+		finish = asyncio.Event()
+		original = self.backend.history
+		async def delayed(chatId, nCount):
+			if chatId == 1:
+				started.set()
+				await finish.wait()
+			return await original(chatId, nCount)
+		self.backend.history = delayed
+		task = asyncio.create_task(self.terminal.open_chat(1))
+		await started.wait()
+		await self.terminal.receive(CMessage("live", 1, "Иван", "Пришло во время загрузки", 3000))
+		await self.terminal.open_chat(2)
+		finish.set()
+		await task
+		self.assertEqual(self.terminal.chatId, 2)
+		self.assertNotIn("Пришло во время загрузки", self.terminal.history.text)
+		await self.terminal.open_chat(1)
+		self.assertIn("Пришло во время загрузки", self.terminal.history.text)
+
+	async def test_recipient_is_fixed_while_sending(self):
+		await self.terminal.open_chat(1)
+		self.terminal.composer.text = "Для первого"
+		started, finish = asyncio.Event(), asyncio.Event()
+		async def delayed(chatId, sText):
+			self.assertEqual(chatId, 1)
+			started.set()
+			await finish.wait()
+		self.backend.send = delayed
+		task = asyncio.create_task(self.terminal.send_message())
+		await started.wait()
+		await self.terminal.open_chat(2)
+		self.terminal.composer.text = "Для второго"
+		finish.set()
+		await task
+		self.assertEqual(self.terminal.composer.text, "Для второго")
+		self.assertEqual(self.terminal.drafts[1], "")
+
+	async def test_filter_matches_names(self):
+		self.terminal.search.text = "команда"
+		self.assertEqual([chat.id for chat in self.terminal.visible_chats()], [2])
+
+	async def test_connection_loss_disables_sending_and_restore_preserves_draft(self):
+		await self.terminal.open_chat(1)
+		self.terminal.composer.text = "Мой черновик"
+		self.terminal.connection_changed(False, "Нет связи")
+		self.assertFalse(self.terminal.ready)
+		await self.terminal.restore_chat()
+		self.assertIn(1, self.terminal.ready)
+		self.assertEqual(self.terminal.chatId, 1)
+		self.assertEqual(self.terminal.composer.text, "Мой черновик")
+
+	async def test_failed_history_prevents_sending_to_unloaded_chat(self):
+		self.backend.history = AsyncMock(side_effect=ConnectionError())
+		with self.assertRaises(ConnectionError):
+			await self.terminal.open_chat(2)
+		self.terminal.composer.text = "Не отправляй"
+		self.backend.send = AsyncMock()
+		await self.terminal.send_message()
+		self.backend.send.assert_not_awaited()
+		self.assertNotIn(2, self.terminal.loading)
+
+	def test_terminal_control_characters_removed(self):
+		sText = safe_text("текст\x1b]52;c;ZXZpbA==\x07\r\x9b31m\u202e\nпривет")
+		for c in ("\x1b", "\x07", "\r", "\x9b", "\u202e"):
+			self.assertNotIn(c, sText)
+		self.assertIn("\nпривет", sText)
+
+
+class CScreenOutput(DummyOutput):
+	nColumns = 100
+
+	def get_size(self):
+		return Size(rows=30, columns=self.nColumns)
+
+
+class CScreenTests(unittest.IsolatedAsyncioTestCase):
+	async def test_f6_file_picker_ctrl_v_and_attachment_send(self):
+		with create_pipe_input() as input, tempfile.TemporaryDirectory() as directory:
+			pFile = Path(directory) / "картинка с пробелами.png"
+			pFile.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(30))
+			backend = CDemoBackend()
+			backend.send = AsyncMock(wraps=backend.send)
+			terminal = CTerminal(backend, "test", input=input, output=CScreenOutput())
+			terminal.clipboard.read = AsyncMock(return_value=(pFile.read_bytes(), True))
+			task = asyncio.create_task(terminal.run())
+			async def wait_until(predicate):
+				for nAttempt in range(200):
+					if predicate():
+						return
+					await asyncio.sleep(.01)
+				self.fail("Attachment interface did not reach expected state")
+			try:
+				await wait_until(lambda: 1 in terminal.ready)
+				input.send_text("\x1b[17~")
+				await wait_until(lambda: terminal.bFilePickerOpen)
+				terminal.filePath.text = str(pFile)
+				input.send_text("\r")
+				await wait_until(lambda: len(terminal.attachmentDrafts[1]) == 1)
+				self.assertFalse(terminal.bFilePickerOpen)
+				self.assertTrue(terminal.app.layout.has_focus(terminal.composer))
+				backend.send.assert_not_awaited()
+				input.send_text("\x1b[18~")
+				await wait_until(lambda: not terminal.attachmentDrafts[1])
+				input.send_text("\x16")
+				await wait_until(lambda: len(terminal.attachmentDrafts[1]) == 1)
+				input.send_text("Подпись\r")
+				await wait_until(lambda: backend.send.await_count == 1 and not terminal.bSending)
+				self.assertFalse(terminal.attachmentDrafts[1])
+				self.assertEqual(backend.messages[-1].text, "Подпись")
+				self.assertEqual(len(backend.messages[-1].images), 1)
+			finally:
+				input.send_text("\x11")
+				await asyncio.wait_for(task, 2)
+			self.assertFalse(Path(terminal.outgoing.directory.name).exists())
+
+	async def test_real_mouse_wheel_reaches_both_bounds_of_giant_wrapped_line_and_resizes(self):
+		with create_pipe_input() as input:
+			backend = CDemoBackend()
+			backend.messages = [CMessage("giant", 1, "界Иван", "界👍 длинная строка " * 80)]
+			output = CScreenOutput()
+			output.nColumns = 40
+			terminal = CTerminal(backend, "test", input=input, output=output)
+			task = asyncio.create_task(terminal.run())
+			async def wait_until(predicate):
+				for attempt in range(200):
+					if predicate():
+						return
+					await asyncio.sleep(0.005)
+				self.fail("Wheel event did not repaint")
+			def position():
+				return terminal.history.window.vertical_scroll, terminal.history.window.vertical_scroll_2
+			async def wheel(up):
+				info = terminal.history.window.render_info
+				y, x = next(iter(info._rowcol_to_yx.values()))
+				nRender = terminal.app.render_counter
+				input.send_text(f"\x1b[<{64 if up else 65};{x + 1};{y + 1}M")
+				await wait_until(lambda: terminal.app.render_counter > nRender)
+			async def to_bound(up):
+				previous = position()
+				changed = 0
+				for attempt in range(200):
+					await wheel(up)
+					current = position()
+					self.assertTrue(current <= previous if up else current >= previous)
+					if current == previous:
+						break
+					changed += 1
+					previous = current
+				else:
+					self.fail("Wheel never reached its bound")
+				self.assertGreater(changed, 3)
+				return position()
+			try:
+				await wait_until(lambda: 1 in terminal.ready and terminal.history.window.render_info is not None)
+				terminal.composer.text = "Черновик"
+				await wait_until(lambda: terminal.history.window.render_info.get_height_for_line(0) > terminal.history.window.render_info.window_height)
+				for withCounters in (False, True):
+					if withCounters:
+						backend.messages[0].reactions = {"👍": 2}
+						terminal.render_history(True)
+						await wait_until(lambda: terminal.history.window.render_info.ui_content.line_count == 2)
+					self.assertEqual(await to_bound(True), (0, 0))
+					bottom = await to_bound(False)
+					self.assertGreater(bottom, (0, 3))
+					self.assertEqual(await to_bound(True), (0, 0))
+				output.nColumns = 80
+				nRender = terminal.app.render_counter
+				terminal.app._on_resize()
+				await wait_until(lambda: terminal.app.render_counter > nRender)
+				await to_bound(False)
+				self.assertEqual(await to_bound(True), (0, 0))
+				self.assertEqual(terminal.composer.text, "Черновик")
+				# Fragment callbacks defer wheel handling to the chat window.
+				callback = next(item[2] for item in terminal.chat_fragments() if len(item) == 3)
+				self.assertIs(callback(MouseEvent(Point(0, 0), MouseEventType.SCROLL_UP, MouseButton.NONE, frozenset())), NotImplemented)
+			finally:
+				input.send_text("\x11")
+				await asyncio.wait_for(task, 2)
+
+	async def test_f3_hides_and_restores_header_and_bottom_panel(self):
+		with create_pipe_input() as input:
+			terminal = CTerminal(CDemoBackend(), "test", input=input, output=CScreenOutput())
+			task = asyncio.create_task(terminal.run())
+			async def wait_until(predicate):
+				for nAttempt in range(150):
+					if predicate():
+						return
+					await asyncio.sleep(0.01)
+				self.fail("F3 did not update the layout")
+			def screen_text():
+				screen = terminal.app.renderer._last_screen
+				return "\n".join("".join(row[nX].char for nX in range(100)) for _, row in sorted(screen.data_buffer.items()))
+			try:
+				await wait_until(lambda: 1 in terminal.ready and terminal.history.window.render_info is not None)
+				nHeight = terminal.history.window.render_info.window_height
+				terminal.composer.text = "Черновик"
+				self.assertIn(" MAX Term", screen_text().splitlines()[0])
+				self.assertIn("F2: картинки", screen_text())
+				terminal.search.text = "Избранное"
+				historyFrame = terminal.rightPane.children[0]
+				for nMode, bVisible in ((1, False), (2, False), (0, True)) * 2:
+					nRender = terminal.app.render_counter
+					input.send_text("\x1bOR")
+					await wait_until(lambda: terminal.nLayoutMode == nMode and terminal.bChromeVisible == bVisible and terminal.app.render_counter > nRender)
+					self.assertEqual(terminal.history.window.render_info.window_height, nHeight if bVisible else nHeight + (5 if nMode == 2 else 3))
+					self.assertEqual("Сообщение · Enter" in screen_text(), nMode != 2)
+					self.assertEqual("Чаты" in screen_text(), nMode != 2)
+					self.assertIn(terminal.chat_title(), screen_text())
+					self.assertIs(terminal.rightPane.children[0], historyFrame)
+					searchY = terminal.search.window.render_info._rowcol_to_yx[0, 0][0]
+					chatY = terminal.chatWindow.render_info._rowcol_to_yx[0, 0][0]
+					self.assertGreater(searchY, chatY)
+					self.assertEqual(terminal.search.text, "Избранное")
+					self.assertEqual(" MAX Term" in screen_text().splitlines()[0], bVisible)
+					self.assertEqual("F2: картинки" in screen_text(), bVisible)
+					self.assertEqual("Готово · Enter" in screen_text(), bVisible)
+					self.assertEqual(terminal.composer.text, "Черновик")
+					self.assertTrue(terminal.app.layout.has_focus(terminal.composer))
+			finally:
+				input.send_text("\x11")
+				await asyncio.wait_for(task, 2)
+
+	async def test_chat_titles_hide_and_restore_sidebar_without_losing_state(self):
+		with create_pipe_input() as input:
+			backend = CDemoBackend()
+			backend.history = AsyncMock(wraps=backend.history)
+			terminal = CTerminal(backend, "test", input=input, output=CScreenOutput())
+			task = asyncio.create_task(terminal.run())
+			async def wait_until(predicate):
+				for nAttempt in range(150):
+					if predicate():
+						return
+					await asyncio.sleep(0.01)
+				self.fail("Sidebar did not reach expected state")
+			async def click_title(sTitle):
+				await wait_until(lambda: sTitle in "".join(terminal.app.renderer._last_screen.data_buffer[1][nX].char for nX in range(100)))
+				nRender = terminal.app.render_counter
+				screen = terminal.app.renderer._last_screen
+				row = screen.data_buffer[1]
+				sRow = "".join(row[nX].char for nX in range(100))
+				nX = sRow.index(sTitle) + 1
+				input.send_text(f"\x1b[<0;{nX};2M\x1b[<0;{nX};2m")
+				await wait_until(lambda: terminal.app.render_counter > nRender)
+			try:
+				await wait_until(lambda: 1 in terminal.ready and terminal.history.window.render_info is not None)
+				terminal.composer.text = "Черновик"
+				terminal.search.text = "Избранное"
+				terminal.app.layout.focus(terminal.search)
+				terminal.app.invalidate()
+				for sKey, control in ((None, terminal.composer), ("\t", terminal.chatWindow), ("\x06", terminal.search)):
+					await click_title(terminal.chat_title() if sKey is None else "Чаты")
+					self.assertFalse(terminal.bChatsVisible)
+					self.assertTrue(terminal.app.layout.has_focus(terminal.composer))
+					self.assertNotIn(terminal.chatWindow, terminal.app.layout.visible_windows)
+					self.assertEqual(terminal.history.window.render_info.window_width, 97)
+					if sKey is None:
+						await click_title(terminal.chat_title())
+					else:
+						input.send_text(sKey)
+						await wait_until(lambda: terminal.bChatsVisible and terminal.chatWindow in terminal.app.layout.visible_windows)
+					self.assertTrue(terminal.bChatsVisible)
+					self.assertTrue(terminal.app.layout.has_focus(control))
+					self.assertIn(terminal.chatWindow, terminal.app.layout.visible_windows)
+					self.assertLess(terminal.history.window.render_info.window_width, 80)
+					self.assertEqual(terminal.chatId, 1)
+					self.assertEqual(terminal.composer.text, "Черновик")
+					self.assertEqual(terminal.search.text, "Избранное")
+				backend.history.assert_awaited_once()
+			finally:
+				input.send_text("\x11")
+				await asyncio.wait_for(task, 2)
+
+	async def test_resize_clears_terminal_before_repainting_and_preserves_draft(self):
+		with create_pipe_input() as input:
+			stream = StringIO()
+			size = Size(rows=30, columns=100)
+			output = Vt100_Output(stream, lambda: size, enable_cpr=False)
+			terminal = CTerminal(CDemoBackend(), "test", input=input, output=output)
+			task = asyncio.create_task(terminal.run())
+			async def wait_until(predicate):
+				for nAttempt in range(150):
+					if predicate():
+						return
+					await asyncio.sleep(0.01)
+				self.fail("Terminal did not repaint after resize")
+			try:
+				await wait_until(lambda: 1 in terminal.ready and terminal.history.window.render_info is not None)
+				terminal.composer.text = "Черновик перед просмотром картинки"
+				for size in (Size(rows=30, columns=50), Size(rows=30, columns=100), Size(rows=24, columns=100)):
+					nStart = len(stream.getvalue())
+					nRender = terminal.app.render_counter
+					terminal.app._on_resize()
+					await wait_until(lambda: terminal.app.render_counter > nRender)
+					sOutput = stream.getvalue()[nStart:]
+					self.assertIn("\x1b[2J\x1b[1;1H", sOutput)
+					self.assertNotIn("\x1b[?1049l", sOutput)
+					self.assertEqual(terminal.composer.text, "Черновик перед просмотром картинки")
+					self.assertTrue(terminal.app.layout.has_focus(terminal.composer))
+				nStart = len(stream.getvalue())
+				nRender = terminal.app.render_counter
+				terminal.set_status("Обычное обновление")
+				await wait_until(lambda: terminal.app.render_counter > nRender)
+				self.assertNotIn("\x1b[2J", stream.getvalue()[nStart:])
+			finally:
+				input.send_text("\x11")
+				await asyncio.wait_for(task, 2)
+
+	async def test_mouse_click_opens_wrapped_image_marker_after_scrolling(self):
+		with create_pipe_input() as input:
+			backend = CDemoBackend()
+			first, second = CImage("https://cdn.example/first.png"), CImage("https://cdn.example/second.png")
+			backend.messages = [CMessage(str(nIndex), 1, "Иван", f"Сообщение {nIndex}", nIndex * 1000) for nIndex in range(1, 31)]
+			backend.messages.append(CMessage("photo", 1, "Иван", "Подпись\n" + "🌏 длинный текст " * 10, 31000, [first, second]))
+			terminal = CTerminal(backend, "test", input=input, output=CScreenOutput())
+			terminal.imageViewer = MagicMock()
+			terminal.imageViewer.open = AsyncMock()
+			task = asyncio.create_task(terminal.run())
+			async def wait_until(predicate):
+				for nAttempt in range(150):
+					if predicate():
+						return
+					await asyncio.sleep(0.01)
+				self.fail("Mouse click did not reach image marker")
+			try:
+				await wait_until(lambda: 1 in terminal.ready and terminal.history.window.render_info is not None)
+				terminal.composer.text = "Черновик"
+				nStart = terminal.imageRanges[1][0]
+				nRow, nColumn = terminal.history.document.translate_index_to_position(nStart + 3)
+				await wait_until(lambda: (nRow, nColumn) in terminal.history.window.render_info._rowcol_to_yx)
+				nY, nX = terminal.history.window.render_info._rowcol_to_yx[nRow, nColumn]
+				input.send_text(f"\x1b[<0;{nX + 1};{nY + 1}M\x1b[<0;{nX + 1};{nY + 1}m")
+				await wait_until(lambda: terminal.imageViewer.open.await_count == 1)
+				terminal.imageViewer.open.assert_awaited_once_with(second)
+				self.assertEqual(terminal.composer.text, "Черновик")
+				self.assertFalse(terminal.bImagePickerOpen)
+			finally:
+				input.send_text("\x11")
+				await asyncio.wait_for(task, 2)
+
+	async def test_f2_picker_keyboard_opens_selected_image(self):
+		with create_pipe_input() as input:
+			backend = CDemoBackend()
+			first, second = CImage("https://cdn.example/first.png"), CImage("https://cdn.example/second.png")
+			backend.messages[0].images = [first, second]
+			terminal = CTerminal(backend, "test", input=input, output=CScreenOutput())
+			terminal.imageViewer = MagicMock()
+			terminal.imageViewer.open = AsyncMock()
+			task = asyncio.create_task(terminal.run())
+			async def wait_until(predicate):
+				for nAttempt in range(150):
+					if predicate():
+						return
+					await asyncio.sleep(0.01)
+				self.fail("Image picker did not reach expected state")
+			try:
+				await wait_until(lambda: 1 in terminal.ready)
+				input.send_text("\x1bOQ")
+				await wait_until(lambda: terminal.bImagePickerOpen)
+				input.send_text("\x1b[A\r")
+				await wait_until(lambda: terminal.imageViewer.open.await_count == 1)
+				terminal.imageViewer.open.assert_awaited_once_with(first)
+				self.assertFalse(terminal.bImagePickerOpen)
+			finally:
+				input.send_text("\x11")
+				await asyncio.wait_for(task, 2)
+			terminal.imageViewer.close.assert_called_once()
+
+	async def test_sent_message_is_visible_after_scrolling_to_old_history(self):
+		with create_pipe_input() as input:
+			backend = CDemoBackend()
+			backend.messages = [CMessage(str(nIndex), 1, "Иван", f"Сообщение {nIndex}", nIndex * 1000) for nIndex in range(1, 61)]
+			terminal = CTerminal(backend, "test", input=input, output=CScreenOutput())
+			task = asyncio.create_task(terminal.run())
+			async def wait_until(predicate):
+				for nAttempt in range(150):
+					if predicate():
+						return
+					await asyncio.sleep(0.01)
+				self.fail("History did not reach expected scroll position")
+			try:
+				await wait_until(lambda: 1 in terminal.ready and terminal.history.window.render_info is not None)
+				terminal.history.buffer.cursor_position = 0
+				terminal.app.invalidate()
+				await wait_until(lambda: terminal.history.window.vertical_scroll == 0)
+				input.send_text("Последнее сообщение\r")
+				await wait_until(lambda: len(backend.messages) == 61 and not terminal.bSending)
+				await wait_until(lambda: terminal.history.window.render_info.last_visible_line() == terminal.history.document.line_count - 1)
+				self.assertGreater(terminal.history.window.vertical_scroll, 0)
+				self.assertTrue(terminal.app.layout.has_focus(terminal.composer))
+			finally:
+				input.send_text("\x11")
+				await asyncio.wait_for(task, 2)
+
+	async def test_keyboard_layout_and_shutdown(self):
+		with create_pipe_input() as input:
+			backend = CDemoBackend()
+			backend.close = AsyncMock()
+			output = CScreenOutput()
+			terminal = CTerminal(backend, "test", input=input, output=output)
+			task = asyncio.create_task(terminal.run())
+			async def wait_until(predicate):
+				for nAttempt in range(150):
+					if predicate():
+						return
+					await asyncio.sleep(0.01)
+				self.fail("UI did not reach expected state")
+			try:
+				await wait_until(lambda: 1 in terminal.ready and terminal.chatWindow.render_info is not None)
+				self.assertTrue(16 <= terminal.chatWindow.render_info.window_width <= 22)
+				for nColumns in (80, 120):
+					output.nColumns = nColumns
+					terminal.app.invalidate()
+					await wait_until(lambda: abs((terminal.chatWindow.render_info.window_width + 2) / nColumns - 0.2) < 0.04)
+				input.send_text("\t\x1b[B\r")
+				await wait_until(lambda: terminal.chatId == 2 and 2 in terminal.ready)
+				input.send_text("Привет\r")
+				await wait_until(lambda: len(backend.messages) == 3)
+				self.assertEqual(backend.messages[-1].chatId, 2)
+				self.assertEqual(backend.messages[-1].text, "Привет")
+			finally:
+				input.send_text("\x11")
+				await asyncio.wait_for(task, 2)
+			backend.close.assert_awaited_once()

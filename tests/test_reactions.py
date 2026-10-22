@@ -1,0 +1,438 @@
+import asyncio
+import os
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, MagicMock
+
+from prompt_toolkit.input import create_pipe_input
+from pymax.protocol import InboundFrame, Opcode
+from pymax.exceptions import ApiError
+from pymax.types.domain.message import ReactionInfo
+
+from max_term.account import CAccountBackend
+from max_term.bot import CBotBackend
+from max_term.model import CChat, CImage, CMessage, CDemoBackend
+from max_term.tui import CTerminal
+from test_tui import CScreenOutput
+
+
+def info(counters=None, own=None):
+	return ReactionInfo.model_validate({"counters": [{"reaction": key, "count": value} for key, value in (counters or {}).items()], "yourReaction": own})
+
+
+def wire(text="Текст", reactions=None):
+	return SimpleNamespace(id=7, chat_id=1, sender=42, text=text, time=1000, attaches=[], reaction_info=reactions)
+
+
+class CAccountReactionTests(unittest.IsolatedAsyncioTestCase):
+	def setUp(self):
+		self.temp = tempfile.TemporaryDirectory()
+		nMask = os.umask(0o077)
+		try:
+			self.backend = CAccountBackend(self.temp.name)
+		finally:
+			os.umask(nMask)
+		self.backend.client = MagicMock()
+		self.backend.client.is_connected = True
+		self.backend.callback = AsyncMock()
+		self.service = self.backend.client._app.api.messages
+		self.service.get_reactions = AsyncMock(return_value={})
+		self.service.add_reaction = AsyncMock(return_value=info({"👍": 1}, "👍"))
+		self.service.remove_reaction = AsyncMock(return_value=info())
+		self.message = self.backend.cache_message(CMessage("7", 1, "Иван", "Текст"))
+
+	def tearDown(self):
+		self.temp.cleanup()
+
+	async def test_server_rejection_is_reported_without_callback_or_retry(self):
+		self.service.add_reaction.side_effect = ApiError(opcode=178, error="error.message.length", localized_message="Неверный идентификатор сообщения")
+		with self.assertRaisesRegex(RuntimeError, "MAX отклонил изменение реакции:.*error.message.length"):
+			await self.backend.react(1, "7", "😂")
+		self.service.add_reaction.assert_awaited_once()
+		self.backend.callback.assert_not_awaited()
+		self.assertIsNone(self.message.ownReaction)
+
+
+	async def test_add_switch_remove_use_server_ownership_and_real_sdk_models(self):
+		self.service.get_reactions.return_value = {"7": info({"❤️": 2}, "❤️")}
+		await self.backend.react(1, "7", "👍")
+		self.service.get_reactions.assert_awaited_once_with(chat_id=1, message_ids=[7])
+		self.service.add_reaction.assert_awaited_once_with(chat_id=1, message_id=7, reaction="👍")
+		self.assertEqual((self.message.reactions, self.message.ownReaction), ({"👍": 1}, "👍"))
+		self.backend.callback.assert_awaited_once_with(self.message)
+		self.service.get_reactions.return_value = {"7": info({"❤️": 2}, "❤")}
+		await self.backend.react(1, "7", "❤️")
+		self.service.remove_reaction.assert_awaited_once_with(chat_id=1, message_id=7)
+		self.assertEqual((self.message.reactions, self.message.ownReaction), ({}, None))
+
+	async def test_empty_mutation_response_refreshes_and_missing_message_clears_counters(self):
+		self.service.add_reaction.return_value = None
+		self.service.get_reactions.side_effect = [{"7": info()}, {"7": info({"👍": 4}, "👍")}, {}]
+		await self.backend.react(1, "7", "👍")
+		self.assertEqual((self.message.reactions, self.message.ownReaction), ({"👍": 4}, "👍"))
+		await self.backend.refresh_reactions(self.message)
+		self.assertEqual((self.message.reactions, self.message.ownReaction), ({}, None))
+
+	async def test_failed_refresh_and_unknown_message_do_not_mutate_or_publish(self):
+		self.service.get_reactions.return_value = None
+		with self.assertRaises(RuntimeError):
+			await self.backend.react(1, "7", "👍")
+		with self.assertRaises(ValueError):
+			await self.backend.react(1, "missing", "👍")
+		self.service.add_reaction.assert_not_awaited()
+		self.backend.callback.assert_not_awaited()
+
+	async def test_stale_history_preserves_new_reaction_then_fresh_history_clears_it(self):
+		entered, release = asyncio.Event(), asyncio.Event()
+		async def load_names(ids):
+			entered.set()
+			await release.wait()
+		self.backend.load_names = load_names
+		self.backend.client.fetch_history = AsyncMock(return_value=[wire(reactions=info())])
+		task = asyncio.create_task(self.backend.history(1))
+		try:
+			await asyncio.wait_for(entered.wait(), 1)
+			await self.backend.react(1, "7", "👍")
+		finally:
+			release.set()
+		messages = await asyncio.wait_for(task, 1)
+		self.assertIs(messages[0], self.message)
+		self.assertEqual((messages[0].reactions, messages[0].ownReaction), ({"👍": 1}, "👍"))
+		messages = await self.backend.history(1)
+		self.assertIs(messages[0], self.message)
+		self.assertEqual((messages[0].reactions, messages[0].ownReaction), ({}, None))
+
+	async def test_history_during_reaction_preserves_identity_new_text_and_callback(self):
+		entered, release = asyncio.Event(), asyncio.Event()
+		async def add(**options):
+			entered.set()
+			await release.wait()
+			return info({"👍": 1}, "👍")
+		self.service.add_reaction.side_effect = add
+		task = asyncio.create_task(self.backend.react(1, "7", "👍"))
+		try:
+			await asyncio.wait_for(entered.wait(), 1)
+			updated = self.backend.cache_message(self.backend.convert(wire("Новый текст", info())), self.backend.nReactionVersion)
+			self.assertIs(updated, self.message)
+		finally:
+			release.set()
+		await asyncio.wait_for(task, 1)
+		self.assertEqual((updated.text, updated.reactions, updated.ownReaction), ("Новый текст", {"👍": 1}, "👍"))
+		self.backend.callback.assert_awaited_once_with(updated)
+
+	async def test_repeated_clicks_are_serialized_and_toggle_against_fresh_server_state(self):
+		entered, release = asyncio.Event(), asyncio.Event()
+		async def add(**options):
+			entered.set()
+			await release.wait()
+			return info({"👍": 1}, "👍")
+		self.service.add_reaction.side_effect = add
+		self.service.get_reactions.side_effect = [{}, {"7": info({"👍": 1}, "👍")}]
+		first = asyncio.create_task(self.backend.react(1, "7", "👍"))
+		await asyncio.wait_for(entered.wait(), 1)
+		second = asyncio.create_task(self.backend.react(1, "7", "👍"))
+		try:
+			await asyncio.sleep(0)
+			self.assertEqual(self.service.get_reactions.await_count, 1)
+		finally:
+			release.set()
+		await asyncio.wait_for(asyncio.gather(first, second), 1)
+		self.service.add_reaction.assert_awaited_once()
+		self.service.remove_reaction.assert_awaited_once()
+		self.assertEqual(self.message.reactions, {})
+
+	async def test_real_dispatcher_updates_cached_reactions_without_new_message(self):
+		with tempfile.TemporaryDirectory() as directory:
+			backend = CAccountBackend(directory)
+			client = backend.client
+			await client._ensure_runtime()
+			client._app.connection._is_open = True
+			client._app.me = SimpleNamespace(contact=SimpleNamespace(id=1))
+			client.connect = AsyncMock()
+			client._app.api.messages.get_reactions = AsyncMock(return_value={"7": info({"👎": 3}, "👎")})
+			message = backend.cache_message(CMessage("7", 1, "Иван", "Текст"))
+			callback = AsyncMock()
+			try:
+				await backend.connect(callback)
+				await client._app.on_event(InboundFrame(opcode=Opcode.NOTIF_MSG_REACTIONS_CHANGED, cmd=0, seq=1, payload={"messageId": "7", "chatId": 1, "counters": [{"reaction": "👎", "count": 3}], "totalCount": 3}))
+				callback.assert_awaited_once_with(message)
+				self.assertEqual((message.reactions, message.ownReaction), ({"👎": 3}, "👎"))
+			finally:
+				await backend.close()
+
+
+	async def test_sdk_history_missing_reaction_info_batches_reads_and_displays_counters(self):
+		from prompt_toolkit.input import DummyInput
+		from prompt_toolkit.output import DummyOutput
+		from pymax.types.domain.message import Message
+		messages = [Message.model_validate({"id": messageId, "chatId": 1, "sender": 42, "text": f"Текст {messageId}", "time": 1000, "type": "TEXT"}) for messageId in (7, 8)]
+		self.assertTrue(all(item.reaction_info is None for item in messages))
+		self.backend.load_names = AsyncMock()
+		self.backend.client.fetch_history = AsyncMock(return_value=messages)
+		self.service.get_reactions.return_value = {"7": info({"👍": 2}, "👍"), "8": info({"❤️": 3})}
+		terminal = CTerminal(self.backend, "test", input=DummyInput(), output=DummyOutput())
+		terminal.chats[1] = CChat(1, "Тест")
+		await terminal.open_chat(1)
+		self.service.get_reactions.assert_awaited_once_with(chat_id=1, message_ids=[7, 8])
+		self.assertIn("Текст 7\n👍 2", terminal.history.text)
+		self.assertTrue(terminal.history.text.endswith("Текст 8\n❤ 3"))
+		self.assertEqual(terminal.messages[1]["7"].ownReaction, "👍")
+
+	async def test_sparse_sdk_mutation_response_triggers_postread_for_add_and_remove(self):
+		sparse = ReactionInfo.model_validate({"totalCount": 1})
+		self.assertEqual(sparse.model_fields_set, {"total_count"})
+		for bRemove in (False, True):
+			with self.subTest(remove=bRemove):
+				self.service.get_reactions.reset_mock()
+				before = info({"👍": 2}, "👍") if bRemove else info()
+				after = info({"👍": 1}) if bRemove else info({"👍": 1}, "👍")
+				self.service.get_reactions.side_effect = [{"7": before}, {"7": after}]
+				operation = self.service.remove_reaction if bRemove else self.service.add_reaction
+				operation.return_value = sparse
+				await self.backend.react(1, "7", "👍")
+				self.assertEqual(self.service.get_reactions.await_count, 2)
+				self.assertEqual(self.message.reactions, {"👍": 1})
+				self.assertEqual(self.message.ownReaction, None if bRemove else "👍")
+
+	async def test_failed_history_hydration_preserves_new_text_cached_counts_and_logs(self):
+		from pymax.types.domain.message import Message
+		from unittest.mock import patch
+		self.backend.load_names = AsyncMock()
+		self.backend.client.fetch_history = AsyncMock(return_value=[Message.model_validate({"id": 7, "chatId": 1, "sender": 42, "text": "Новый текст", "time": 1000, "type": "TEXT"})])
+		for failure in (None, ConnectionError("offline")):
+			with self.subTest(failure=failure):
+				self.message.reactions, self.message.ownReaction = {"👍": 4}, "👍"
+				self.service.get_reactions.side_effect = failure if isinstance(failure, Exception) else None
+				self.service.get_reactions.return_value = None
+				with self.assertLogs("max_term.account", level="ERROR") as output:
+					messages = await self.backend.history(1)
+				self.assertIs(messages[0], self.message)
+				self.assertEqual((messages[0].text, messages[0].reactions, messages[0].ownReaction), ("Новый текст", {"👍": 4}, "👍"))
+				self.assertTrue(any("Не удалось загрузить реакции" in str(call) for call in output.output))
+		# An empty successful mapping is authoritative, unlike a failed read.
+		self.service.get_reactions.side_effect = None
+		self.service.get_reactions.return_value = {}
+		messages = await self.backend.history(1)
+		self.assertEqual((messages[0].text, messages[0].reactions, messages[0].ownReaction), ("Новый текст", {}, None))
+
+	async def test_sdk_partial_fields_preserve_absent_values_and_clear_explicit_empty_or_null(self):
+		from pymax.types.domain.message import Message
+		self.backend.load_names = AsyncMock()
+		self.backend.client.fetch_history = AsyncMock(return_value=[Message.model_validate({"id": 7, "chatId": 1, "sender": 42, "text": "Текст", "time": 1000, "type": "TEXT"})])
+		cases = [({"totalCount": 9}, {"total_count"}, {"👍": 4}, "👍"),
+			({"counters": []}, {"counters"}, {}, "👍"),
+			({"yourReaction": None}, {"your_reaction"}, {"👍": 4}, None),
+			({"counters": [], "yourReaction": None}, {"counters", "your_reaction"}, {}, None)]
+		for payload, fields, counters, own in cases:
+			with self.subTest(payload=payload):
+				self.message.reactions, self.message.ownReaction = {"👍": 4}, "👍"
+				partial = ReactionInfo.model_validate(payload)
+				self.assertEqual(partial.model_fields_set, fields)
+				self.service.get_reactions.return_value = {"7": partial}
+				messages = await self.backend.history(1)
+				self.assertEqual((messages[0].reactions, messages[0].ownReaction), (counters, own))
+
+	async def run_sdk_incoming_hydration(self, *, race=False, history=False):
+		from pymax.types.domain.message import Message
+		backend = CAccountBackend(self.temp.name + "/incoming")
+		client = backend.client
+		await client._ensure_runtime()
+		client._app.connection._is_open = True
+		client._app.me = SimpleNamespace(contact=SimpleNamespace(id=1))
+		client.connect = AsyncMock()
+		backend.userNames[42] = "Иван"
+		payload = {"id": 17, "chatId": 1, "sender": 42, "text": "Входящий текст", "time": 1000, "type": "TEXT"}
+		client.fetch_history = AsyncMock(return_value=[Message.model_validate(payload)])
+		service = client._app.api.messages
+		entered, release = asyncio.Event(), asyncio.Event()
+		async def read(**options):
+			if service.get_reactions.await_count == 1 and race:
+				entered.set()
+				await release.wait()
+				return {}
+			return {"17": info({"👍": 1}, "👍")}
+		service.get_reactions = AsyncMock(side_effect=read)
+		callback = AsyncMock()
+		tasks = []
+		try:
+			await backend.connect(callback)
+			if history:
+				initial = asyncio.create_task(backend.history(1))
+			else:
+				initial = asyncio.create_task(client._app.on_event(InboundFrame(opcode=Opcode.NOTIF_MESSAGE, cmd=0, seq=1, payload=payload)))
+			tasks.append(initial)
+			if race:
+				await asyncio.wait_for(entered.wait(), 1)
+				self.assertNotIn((1, "17"), backend.reactionMessages)
+				update = asyncio.create_task(client._app.on_event(InboundFrame(opcode=Opcode.NOTIF_MSG_REACTIONS_CHANGED, cmd=0, seq=2, payload={"messageId": "17", "chatId": 1, "counters": [{"reaction": "👍", "count": 1}], "totalCount": 1})))
+				tasks.append(update)
+				await asyncio.sleep(0)
+				self.assertFalse(update.done(), "Reaction event was discarded before the new message was cached")
+				release.set()
+			await asyncio.wait_for(asyncio.gather(*tasks), 1)
+			message = backend.reactionMessages[(1, "17")]
+			self.assertEqual((message.text, message.reactions, message.ownReaction), ("Входящий текст", {"👍": 1}, "👍"))
+			self.assertEqual(service.get_reactions.await_count, 2 if race else 1)
+			for call in service.get_reactions.await_args_list:
+				self.assertEqual(call.kwargs, {"chat_id": 1, "message_ids": [17]})
+			self.assertIs(callback.await_args.args[0], message)
+			if history:
+				self.assertIs(initial.result()[0], message)
+		finally:
+			release.set()
+			for task in tasks:
+				if not task.done():
+					task.cancel()
+			await asyncio.gather(*tasks, return_exceptions=True)
+			await backend.close()
+
+	async def test_sdk_dispatcher_hydrates_missing_incoming_reactions(self):
+		await self.run_sdk_incoming_hydration()
+
+	async def test_sdk_reaction_event_waits_for_unknown_incoming_hydration_and_refreshes(self):
+		await self.run_sdk_incoming_hydration(race=True)
+
+	async def test_sdk_reaction_event_waits_for_unknown_history_hydration_and_refreshes(self):
+		await self.run_sdk_incoming_hydration(race=True, history=True)
+
+
+class CReactionUITests(unittest.IsolatedAsyncioTestCase):
+	async def test_demo_add_switch_remove_and_bot_reports_unsupported(self):
+		backend = CDemoBackend()
+		callback = AsyncMock()
+		await backend.connect(callback)
+		message = backend.messages[0]
+		for reaction, expected, own in (("❤️", {"❤️": 1}, "❤️"), ("👍", {"👍": 1}, "👍"), ("👍", {}, None)):
+			await backend.react(1, "1", reaction)
+			self.assertEqual((message.reactions, message.ownReaction), (expected, own))
+		self.assertEqual(callback.await_count, 3)
+		with self.assertRaises(NotImplementedError):
+			await CBotBackend("unused").react(1, "7", "👍")
+
+	async def test_inline_selector_mouse_coordinates_wrap_resize_counters_and_images(self):
+		with create_pipe_input() as input:
+			backend = CDemoBackend()
+			image = CImage("https://cdn.example/photo.png")
+			message = CMessage("7", 1, "界Иван", "Текст с картинкой\nВторая строка", images=[image], reactions={"❤️": 2, "👍": 3}, ownReaction="👍")
+			backend.messages = [CMessage("8", 1, "Пётр", "Без реакций"), message, CMessage("7", 2, "Другой", "Другой чат")]
+			backend.react = AsyncMock(wraps=backend.react)
+			output = CScreenOutput()
+			terminal = CTerminal(backend, "test", input=input, output=output)
+			terminal.imageViewer = MagicMock()
+			terminal.history.control.onImageClick = MagicMock(wraps=terminal.history.control.onImageClick)
+			terminal.imageViewer.open = AsyncMock()
+			task = asyncio.create_task(terminal.run())
+			async def wait_until(predicate):
+				for attempt in range(150):
+					if predicate():
+						return
+					await asyncio.sleep(0.01)
+				self.fail("Terminal did not reach expected render/click state")
+			async def click_index(index, secondCell=False):
+				row, column = terminal.history.document.translate_index_to_position(index)
+				await wait_until(lambda: (row, column) in terminal.history.window.render_info._rowcol_to_yx)
+				y, x = terminal.history.window.render_info._rowcol_to_yx[row, column]
+				x += int(secondCell)
+				nCalls = terminal.history.control.onImageClick.call_count
+				nRender = terminal.app.render_counter
+				input.send_text(f"\x1b[<0;{x + 1};{y + 1}M\x1b[<0;{x + 1};{y + 1}m")
+				await wait_until(lambda: terminal.history.control.onImageClick.call_count > nCalls and terminal.app.render_counter > nRender)
+			async def click_sender(messageId, secondCell=False):
+				start = next(item[0] for item in terminal.senderRanges if item[3] == messageId)
+				await click_index(start, secondCell)
+			try:
+				await wait_until(lambda: 1 in terminal.ready and terminal.history.window.render_info is not None)
+				terminal.composer.text = "Черновик"
+				self.assertIsNone(terminal.reactionSelector)
+				self.assertNotIn("[❤ 👍 👎 😂]", terminal.history.text)
+				self.assertTrue(terminal.history.text.startswith("--:-- Пётр: Без реакций\n\n--:-- 界Иван: Текст с картинкой"))
+				self.assertEqual(terminal.history.document.lines[-1], "❤ 2 👍 3")
+				self.assertEqual(len(terminal.reactionRanges), 2)
+				# Sender clicks toggle, and opening another message replaces the panel.
+				await click_sender("8")
+				self.assertEqual(terminal.reactionSelector, (1, "8"))
+				self.assertIn("Пётр: [❤ 👍 👎 😂] Без реакций", terminal.history.text)
+				# The colon itself belongs to the sender hit area.
+				await click_index(terminal.senderRanges[0][1] - 1)
+				self.assertIsNone(terminal.reactionSelector)
+				await click_sender("8")
+				await click_sender("7", secondCell=True)
+				self.assertEqual(terminal.reactionSelector, (1, "7"))
+				self.assertEqual(terminal.history.text.count("[❤ 👍 👎 😂]"), 1)
+				self.assertIn("Пётр: Без реакций", terminal.history.text)
+				# Selection hides the panel before the backend operation completes.
+				entered, release = asyncio.Event(), asyncio.Event()
+				async def delayed_react(*args):
+					entered.set()
+					await release.wait()
+					await CDemoBackend.react(backend, *args)
+				backend.react.side_effect = delayed_react
+				try:
+					await click_index(terminal.reactionRanges[1][0], secondCell=True)
+					await asyncio.wait_for(entered.wait(), 1)
+					self.assertIsNone(terminal.reactionSelector)
+					self.assertNotIn("[❤ 👍 👎 😂]", terminal.history.text)
+					self.assertFalse(release.is_set())
+				finally:
+					release.set()
+				await wait_until(lambda: terminal.sStatus == "Реакции обновлены")
+				backend.react.side_effect = None
+				for columns, reaction in ((100, "😂"), (100, "👍"), (40, "❤️"), (20, "👍"), (60, "👎")):
+					if terminal.reactionSelector is None:
+						await click_sender("7", secondCell=True)
+					output.nColumns = columns
+					nRender = terminal.app.render_counter
+					terminal.app._on_resize()
+					await wait_until(lambda: terminal.app.render_counter > nRender and terminal.history.window.render_info.window_width == terminal.nThumbnailWidth)
+					self.assertEqual(terminal.reactionSelector, (1, "7"))
+					self.assertIn("界Иван: [❤ 👍 👎 😂] Текст с картинкой\nВторая строка", terminal.history.text)
+					controls = terminal.reactionRanges[:4]
+					self.assertTrue(all(item[2:4] == (1, "7") for item in controls))
+					# Inter-emoji space must not trigger an action or close the panel.
+					nBefore = backend.react.await_count
+					await click_index(controls[0][1])
+					self.assertEqual(backend.react.await_count, nBefore)
+					self.assertEqual(terminal.reactionSelector, (1, "7"))
+					start = next(item[0] for item in controls if item[4] == reaction)
+					await click_index(start, secondCell=reaction != "❤️")
+					await wait_until(lambda: backend.react.await_count == nBefore + 1 and terminal.sStatus == "Реакции обновлены")
+					self.assertEqual(backend.react.await_args.args, (1, "7", reaction))
+					self.assertIsNone(terminal.reactionSelector)
+					self.assertNotIn("[❤ 👍 👎 😂]", terminal.history.text)
+					self.assertEqual(terminal.composer.text, "Черновик")
+					for start, stop, chatId, messageId, key in terminal.reactionRanges:
+						row, column = terminal.history.document.translate_index_to_position(start)
+						self.assertEqual(terminal.history.document.lines[row], " ".join(terminal.history.text[item[0]:item[1]] for item in terminal.reactionRanges))
+					self.assertEqual(terminal.history.document.translate_index_to_position(terminal.reactionRanges[0][0])[1], 0)
+				# Counter hit offsets also stay correct with the inline panel open.
+				await click_sender("7", secondCell=True)
+				# Own counter has the gray style on the actual screen.
+				start, stop = terminal.ownReactionRanges[0]
+				row, column = terminal.history.document.translate_index_to_position(start)
+				await wait_until(lambda: (row, column) in terminal.history.window.render_info._rowcol_to_yx)
+				y, x = terminal.history.window.render_info._rowcol_to_yx[row, column]
+				cell = terminal.app.renderer._last_screen.data_buffer[y][x]
+				self.assertIn("class:reaction.own", cell.style)
+				self.assertEqual(terminal.app._merged_style.get_attrs_for_style_str(cell.style).bgcolor, "666666")
+				self.assertEqual(terminal.history.text[start:stop], "👎 1")
+				await click_index(start, secondCell=True)
+				await wait_until(lambda: message.ownReaction is None)
+				self.assertNotIn("👎", message.reactions)
+				self.assertIsNone(terminal.reactionSelector)
+				# Marker offsets stay correct both with and without an inline panel.
+				await click_sender("7", secondCell=True)
+				await click_index(terminal.imageRanges[0][0] + 2)
+				await wait_until(lambda: terminal.imageViewer.open.await_count == 1)
+				terminal.imageViewer.open.assert_awaited_once_with(image)
+				# Same message ID in another chat never inherits the open panel.
+				await terminal.open_chat(2)
+				self.assertIsNone(terminal.reactionSelector)
+				self.assertEqual(terminal.history.text, "--:-- Другой: Другой чат")
+				await terminal.open_chat(1)
+				self.assertIsNone(terminal.reactionSelector)
+				self.assertNotIn("[❤ 👍 👎 😂]", terminal.history.text)
+				self.assertEqual(terminal.composer.text, "Черновик")
+			finally:
+				input.send_text("\x11")
+				await asyncio.wait_for(task, 2)

@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.egg-info/
+build/
+dist/
+.env
+*.db
+*.db-*
+*.session*
+.env.*
+*.log
+*.log.*
+max-term.error
+run-proxy.sh
+AGENT_SESSION.md

@@ -1,0 +1,349 @@
+import asyncio
+from collections import deque, defaultdict
+import os
+import logging
+from pathlib import Path
+
+from .model import CChat, CImage, CMessage, safe_text, reaction_key
+
+
+from .logging_setup import configure_sdk_logging
+
+
+logger = logging.getLogger(__name__)
+
+
+class CAccountBackend:
+	def __init__(self, sStateDir, sPhone=None, sProxy=None):
+		from pymax import Client, ExtraConfig, ConsolePasswordProvider, SyncOverrides
+		pStateDir = Path(sStateDir).expanduser()
+		pStateDir.mkdir(mode=0o700, parents=True, exist_ok=True)
+		pStateDir.chmod(0o700)
+		os.umask(0o077)
+		config = ExtraConfig(proxy=sProxy, telemetry=False, log_level="ERROR", sync=SyncOverrides(chats_sync=-1))
+		options = dict(work_dir=str(pStateDir), extra_config=config)
+		if sPhone:
+			self.client = Client(phone=sPhone, session_name="phone.db", password_provider=ConsolePasswordProvider(), **options)
+		else:
+			from .auth import CQRAuthFlow
+			from .connection import CWebClient
+			self.client = CWebClient(session_name="web.db", auth_flow=CQRAuthFlow(), **options)
+		configure_sdk_logging()
+		self.seen = deque(maxlen=2000)
+		self.monitorTask = None
+		self.userNames = {}
+		self.myUserId = None
+		self.connectionLock = asyncio.Lock()
+		self.connectionHandler = None
+		self.bClosing = False
+		self.nameLock = asyncio.Lock()
+		self.nameRetryAfter = {}
+		self.reactionLocks = defaultdict(asyncio.Lock)
+		self.reactionMessages = {}
+		self.reactionSyncLock = asyncio.Lock()
+		self.nReactionVersion = 0
+		self.reactionVersions = {}
+
+	def set_connection_handler(self, handler):
+		self.connectionHandler = handler
+
+	def connection_changed(self, bConnected, sText):
+		if self.connectionHandler:
+			self.connectionHandler(bConnected, sText)
+		else:
+			print(sText, flush=True)
+
+	async def call_connected(self, operation):
+		async with self.connectionLock:
+			if self.bClosing or not self.client.is_connected:
+				raise ConnectionError("Нет соединения с MAX. Ожидайте восстановления связи.")
+			from pymax.exceptions import ApiError
+			try:
+				return await operation()
+			except ApiError as error:
+				logger.exception("Ошибка запроса MAX: opcode=%s error=%s", error.opcode, error.error)
+				if error.opcode not in (178, 179):
+					raise
+				sReason = error.localized_message or error.message or error.error or "причина не указана"
+				sCode = " [" + error.error + "]" if error.error and error.error != sReason else ""
+				raise RuntimeError("MAX отклонил изменение реакции: " + sReason + sCode) from error
+			except Exception:
+				logger.exception("Ошибка выполнения запроса MAX")
+				raise
+
+	def convert(self, message, chatId=None):
+		sText = message.text or ""
+		images = []
+		for item in message.attaches or []:
+			sType = getattr(item, "type", "вложение")
+			if sType == "PHOTO" and getattr(item, "base_url", None):
+				images.append(CImage(item.base_url))
+			else:
+				sText += f" [{sType}]"
+		sSender = "Вы" if self.myUserId is not None and message.sender == self.myUserId else self.userNames.get(message.sender, str(message.sender) if message.sender is not None else "Неизвестный отправитель")
+		nChatId = message.chat_id if message.chat_id is not None else chatId
+		converted = CMessage(str(message.id), nChatId, sSender, sText.strip(), message.time or 0, images)
+		info = getattr(message, "reaction_info", None)
+		if info is not None:
+			self.merge_reactions(converted, info)
+		return converted
+
+	async def connect(self, callback):
+		self.callback = callback
+
+		@self.client.on_message()
+		async def on_message(message, client):
+			async with self.reactionSyncLock:
+				nVersion = self.nReactionVersion
+				await self.load_names([message.sender])
+				converted = await self.hydrate_reactions([message], message.chat_id)
+				message = self.cache_message(converted[0], nVersion)
+			await self.deliver(message)
+
+		@self.client.on_reaction_update()
+		async def on_reaction_update(event, client):
+			async with self.reactionSyncLock:
+				key = (event.chat_id, str(event.message_id))
+				if key not in self.reactionMessages:
+					return
+				async with self.reactionLocks[key]:
+					message = self.reactionMessages.get(key)
+					if message is None:
+						return
+					try:
+						await self.refresh_reactions(message)
+					except Exception:
+						logger.exception("Не удалось обновить реакции: chat_id=%s message_id=%s", *key)
+						# The event has counters, but no ownership: never guess our reaction.
+						self.connection_changed(self.client.is_connected, "Не удалось обновить реакции. F4: перезагрузить историю.")
+						return
+			await self.callback(message)
+
+		print("Подключение к личному аккаунту MAX. При первом входе подтвердите QR в приложении MAX или введите SMS-код.")
+		await self.client.connect()
+		if not self.client.is_connected or self.client.me is None:
+			raise ConnectionError("Вход в MAX не завершён: профиль не получен. Повторите запуск клиента.")
+		self.myUserId = self.client.me.contact.id
+		print("Вход в MAX завершён. Открываю переписку…", flush=True)
+		self.monitorTask = asyncio.create_task(self.monitor())
+
+	async def monitor(self):
+		while not self.bClosing:
+			await asyncio.sleep(2)
+			if self.client.is_connected:
+				continue
+			self.connection_changed(False, "Соединение с MAX потеряно. Восстанавливаю связь…")
+			dDelay = 1
+			while not self.bClosing:
+				try:
+					await self.reconnect()
+				except (ConnectionError, OSError, EOFError, asyncio.TimeoutError):
+					logger.warning("Не удалось восстановить соединение с MAX", exc_info=True)
+					self.connection_changed(False, f"MAX недоступен. Повтор подключения через {dDelay} с.")
+					await asyncio.sleep(dDelay)
+					dDelay = min(dDelay * 2, 30)
+					continue
+				except Exception:
+					logger.exception("Ошибка восстановления сессии MAX")
+					self.connection_changed(False, "Не удалось восстановить сессию MAX. Перезапустите клиент для повторного входа.")
+					return
+				self.connection_changed(True, "Соединение с MAX восстановлено. Обновляю переписку…")
+				break
+
+	async def reconnect(self):
+		async with self.connectionLock:
+			await self.client.close()
+			await asyncio.wait_for(self.client.connect(), 40)
+			if not self.client.is_connected or self.client.me is None:
+				raise ConnectionError("MAX не вернул профиль при восстановлении связи.")
+			self.myUserId = self.client.me.contact.id
+
+	def cache_message(self, message, nHistoryVersion=None):
+		key = (message.chatId, message.id)
+		cached = self.reactionMessages.get(key)
+		if cached is not None:
+			cached.sender, cached.text = message.sender, message.text
+			cached.timestamp, cached.images = message.timestamp, message.images
+			if nHistoryVersion is None or self.reactionVersions.get(key, 0) <= nHistoryVersion:
+				cached.reactions, cached.ownReaction = message.reactions, message.ownReaction
+			message = cached
+		self.reactionMessages[key] = message
+		if nHistoryVersion is None:
+			self.nReactionVersion += 1
+			self.reactionVersions[key] = self.nReactionVersion
+		while len(self.reactionMessages) > 2000:
+			oldKey = next(iter(self.reactionMessages))
+			del self.reactionMessages[oldKey]
+			self.reactionVersions.pop(oldKey, None)
+			lock = self.reactionLocks.get(oldKey)
+			if lock is not None and not lock.locked():
+				del self.reactionLocks[oldKey]
+		return message
+
+	@staticmethod
+	def reaction_fields(info):
+		if info is None:
+			return set()
+		return getattr(info, "model_fields_set", {"counters", "your_reaction"})
+
+	def merge_reactions(self, message, info):
+		fields = self.reaction_fields(info)
+		if "counters" in fields:
+			message.reactions = {item.reaction: item.count for item in info.counters if item.count > 0}
+		if "your_reaction" in fields:
+			message.ownReaction = info.your_reaction
+
+	@staticmethod
+	def empty_reactions():
+		from pymax.types.domain.message import ReactionInfo
+		return ReactionInfo(counters=[], your_reaction=None)
+
+	async def hydrate_reactions(self, messages, chatId):
+		converted = []
+		missing = []
+		for source in messages:
+			message = self.convert(source, chatId)
+			cached = self.reactionMessages.get((message.chatId, message.id))
+			if cached is not None:
+				message.reactions = dict(cached.reactions)
+				message.ownReaction = cached.ownReaction
+			info = getattr(source, "reaction_info", None)
+			if info is not None:
+				self.merge_reactions(message, info)
+			if not {"counters", "your_reaction"} <= self.reaction_fields(info):
+				missing.append(message)
+			converted.append(message)
+		if missing:
+			try:
+				result = await self.call_connected(lambda: self.client._app.api.messages.get_reactions(
+					chat_id=chatId, message_ids=[int(message.id) for message in missing]))
+				if result is None:
+					raise RuntimeError("MAX не вернул состояние реакций.")
+			except Exception:
+				# Missing reaction data must not prevent reading the message itself.
+				logger.exception("Не удалось загрузить реакции: chat_id=%s", chatId)
+			else:
+				for message in missing:
+					self.merge_reactions(message, result.get(message.id, self.empty_reactions()))
+		return converted
+
+	def update_reactions(self, message, info):
+		self.merge_reactions(message, info)
+		self.nReactionVersion += 1
+		self.reactionVersions[(message.chatId, message.id)] = self.nReactionVersion
+
+	async def refresh_reactions(self, message):
+		result = await self.call_connected(lambda: self.client._app.api.messages.get_reactions(
+			chat_id=message.chatId, message_ids=[int(message.id)]))
+		if result is None:
+			raise RuntimeError("MAX не вернул состояние реакций. Обновите историю.")
+		self.update_reactions(message, result.get(message.id, self.empty_reactions()))
+		return message
+
+	async def react(self, chatId, messageId, sReaction):
+		key = (chatId, messageId)
+		async with self.reactionLocks[key]:
+			message = self.reactionMessages.get(key)
+			if message is None:
+				raise ValueError("Обновите историю перед выбором реакции.")
+			await self.refresh_reactions(message)
+			service = self.client._app.api.messages
+			if reaction_key(message.ownReaction) == reaction_key(sReaction):
+				info = await self.call_connected(lambda: service.remove_reaction(chat_id=chatId, message_id=int(messageId)))
+			else:
+				info = await self.call_connected(lambda: service.add_reaction(chat_id=chatId, message_id=int(messageId), reaction=sReaction))
+			if not {"counters", "your_reaction"} <= self.reaction_fields(info):
+				await self.refresh_reactions(message)
+			else:
+				self.update_reactions(message, info)
+			await self.callback(message)
+
+	async def deliver(self, message, nVersion=None):
+		message = self.cache_message(message, nVersion)
+		key = (message.chatId, message.id)
+		if nVersion is not None:
+			self.nReactionVersion += 1
+			self.reactionVersions[key] = self.nReactionVersion
+		if key not in self.seen:
+			self.seen.append(key)
+			await self.callback(message)
+
+	async def list_chats(self):
+		chats = await self.call_connected(lambda: self.client.fetch_chats())
+		me = self.client.me
+		self.myUserId = me.contact.id if me else None
+		self.cache_names(self.client.contacts or [])
+		userIds = set()
+		for chat in chats:
+			if not chat.title and chat.type == "DIALOG":
+				userIds.update(userId for userId in chat.participants if userId != self.myUserId and userId not in self.userNames)
+		await self.load_names(userIds)
+		result = []
+		for chat in chats:
+			sTitle = chat.title
+			if not sTitle and chat.type == "DIALOG":
+				names = [self.userNames[userId] for userId in chat.participants if userId != self.myUserId and userId in self.userNames]
+				sTitle = ", ".join(names)
+				if not sTitle and set(chat.participants) == {self.myUserId}:
+					sTitle = "Избранное"
+			result.append(CChat(chat.id, sTitle or f"Диалог {chat.id}"))
+		return result
+
+	async def load_names(self, userIds):
+		async with self.nameLock:
+			dNow = asyncio.get_running_loop().time()
+			missingIds = sorted({userId for userId in userIds if userId is not None and userId > 0
+				and userId != self.myUserId and userId not in self.userNames
+				and self.nameRetryAfter.get(userId, 0) <= dNow})
+			for nOffset in range(0, len(missingIds), 100):
+				batch = missingIds[nOffset:nOffset + 100]
+				try:
+					users = await asyncio.wait_for(self.call_connected(lambda: self.client.fetch_users(batch)), 5)
+					self.cache_names(users)
+				except Exception:
+					logger.warning("Не удалось загрузить имена отправителей", exc_info=True)
+				for userId in batch:
+					if userId not in self.userNames:
+						self.nameRetryAfter[userId] = asyncio.get_running_loop().time() + 60
+
+	def cache_names(self, users):
+		for user in users:
+			if user is None:
+				continue
+			for name in user.names:
+				sName = (name.name or " ".join(part for part in (name.first_name, name.last_name) if part)).strip()
+				if sName:
+					self.userNames[user.id] = sName
+					break
+
+	async def history(self, chatId, nCount=30):
+		async with self.reactionSyncLock:
+			nHistoryVersion = self.nReactionVersion
+			messages = await self.call_connected(lambda: self.client.fetch_history(chat_id=chatId, backward=nCount))
+			await self.load_names(message.sender for message in messages)
+			converted = await self.hydrate_reactions(messages, chatId)
+			return sorted((self.cache_message(message, nHistoryVersion) for message in converted), key=lambda message: message.timestamp)
+
+	async def send(self, chatId, sText, attachments=()):
+		options = {}
+		if attachments:
+			from pymax import Photo
+			options["attachments"] = [Photo(path=str(item.path)) for item in attachments]
+		async def send():
+			if attachments:
+				from .uploads import CPhotoUploadService
+				app = self.client._app
+				if not isinstance(app.api.uploads, CPhotoUploadService):
+					app.api.uploads = CPhotoUploadService(app.api.uploads)
+			return await self.client.send_message(chat_id=chatId, text=sText or None, **options)
+		message = await self.call_connected(send)
+		converted = self.convert(message, chatId)
+		converted.sender = "Вы"
+		await self.deliver(converted)
+
+	async def close(self):
+		self.bClosing = True
+		if self.monitorTask:
+			self.monitorTask.cancel()
+			await asyncio.gather(self.monitorTask, return_exceptions=True)
+		await self.client.close()

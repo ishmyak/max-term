@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=65"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "max-term"
+version = "0.1.0"
+description = "Терминальный клиент MAX"
+requires-python = ">=3.10"
+dependencies = ["prompt-toolkit>=3.0,<4", "aiohttp>=3.13.5,<4"]
+
+[project.optional-dependencies]
+account = ["maxapi-python==2.4.1"]
+
+[project.scripts]
+max-term = "max_term.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["max_term*"]
