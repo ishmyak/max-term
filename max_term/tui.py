@@ -454,8 +454,9 @@ class CTerminal:
 			if chats:
 				self.spawn(self.open_chat(chats[self.nHighlighted].id))
 
-		@bindings.add("enter", filter=has_focus(self.composer))
+		@bindings.add("enter", filter=has_focus(self.composer) | has_focus(self.history))
 		def send(event):
+			event.app.layout.focus(self.composer)
 			self.spawn(self.send_message())
 
 		@bindings.add("escape", "enter", filter=has_focus(self.composer))

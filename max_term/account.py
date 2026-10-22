@@ -43,6 +43,8 @@ class CAccountBackend:
 		self.reactionSyncLock = asyncio.Lock()
 		self.nReactionVersion = 0
 		self.reactionVersions = {}
+		self.reactionCatalog = None
+		self.reactionCatalogLock = asyncio.Lock()
 
 	def set_connection_handler(self, handler):
 		self.connectionHandler = handler
@@ -240,6 +242,32 @@ class CAccountBackend:
 		self.update_reactions(message, result.get(message.id, self.empty_reactions()))
 		return message
 
+	async def resolve_reaction(self, sReaction):
+		from pymax.protocol import Opcode
+		from pymax.api.response import require_payload_dict
+		async with self.reactionCatalogLock:
+			if self.reactionCatalog is None:
+				# MAX Web resolves reaction strings through the REACTION/ANIMOJI catalog.
+				response = await self.call_connected(lambda: self.client._app.invoke(
+					Opcode.ASSETS_UPDATE, {"type": "REACTION", "sync": 0}))
+				sections = require_payload_dict(response).get("sections", [])
+				ids = list(dict.fromkeys(nId for section in sections if section.get("type") == "REACTION"
+					for nId in section.get("reactions", [])))
+				if not ids:
+					raise RuntimeError("MAX не вернул каталог реакций. Повторите попытку.")
+				response = await self.call_connected(lambda: self.client._app.invoke(
+					Opcode.ASSETS_GET_BY_IDS, {"type": "ANIMOJI", "ids": ids}))
+				items = require_payload_dict(response).get("animojis", [])
+				catalog = {reaction_key(item["emoji"]): item["emoji"] for item in items
+					if item.get("id") in ids and isinstance(item.get("emoji"), str) and item["emoji"]}
+				if not catalog:
+					raise RuntimeError("MAX не вернул идентификаторы реакций. Повторите попытку.")
+				self.reactionCatalog = catalog
+			sCanonical = self.reactionCatalog.get(reaction_key(sReaction))
+			if sCanonical is None:
+				raise ValueError("Эта реакция недоступна в каталоге MAX.")
+			return sCanonical
+
 	async def react(self, chatId, messageId, sReaction):
 		key = (chatId, messageId)
 		async with self.reactionLocks[key]:
@@ -251,7 +279,8 @@ class CAccountBackend:
 			if reaction_key(message.ownReaction) == reaction_key(sReaction):
 				info = await self.call_connected(lambda: service.remove_reaction(chat_id=chatId, message_id=int(messageId)))
 			else:
-				info = await self.call_connected(lambda: service.add_reaction(chat_id=chatId, message_id=int(messageId), reaction=sReaction))
+				sCanonical = await self.resolve_reaction(sReaction)
+				info = await self.call_connected(lambda: service.add_reaction(chat_id=chatId, message_id=int(messageId), reaction=sCanonical))
 			if not {"counters", "your_reaction"} <= self.reaction_fields(info):
 				await self.refresh_reactions(message)
 			else:

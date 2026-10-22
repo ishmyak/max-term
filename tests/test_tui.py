@@ -408,6 +408,49 @@ class CScreenOutput(DummyOutput):
 
 
 class CScreenTests(unittest.IsolatedAsyncioTestCase):
+	async def test_history_focus_enter_cr_lf_sends_draft_and_returns_to_composer(self):
+		with create_pipe_input() as input:
+			backend = CDemoBackend()
+			backend.send = AsyncMock(wraps=backend.send)
+			terminal = CTerminal(backend, "test", input=input, output=CScreenOutput())
+			task = asyncio.create_task(terminal.run())
+			async def wait_until(predicate):
+				for nAttempt in range(150):
+					if predicate():
+						return
+					await asyncio.sleep(.01)
+				self.fail("Enter did not reach expected state")
+			try:
+				await wait_until(lambda: 1 in terminal.ready)
+				for nCount, sEnter in enumerate(("\r", "\n"), 1):
+					terminal.composer.text = f"Из истории {nCount}"
+					input.send_text("\x1b[5~")
+					await wait_until(lambda: terminal.app.layout.has_focus(terminal.history))
+					input.send_text(sEnter)
+					await wait_until(lambda: backend.send.await_count == nCount and not terminal.bSending)
+					self.assertEqual(backend.messages[-1].text, f"Из истории {nCount}")
+					self.assertEqual(terminal.composer.text, "")
+					self.assertTrue(terminal.app.layout.has_focus(terminal.composer))
+				input.send_text("Первая\x1b\rВторая")
+				await wait_until(lambda: terminal.composer.text == "Первая\nВторая")
+				self.assertEqual(backend.send.await_count, 2)
+				input.send_text("\r")
+				await wait_until(lambda: backend.send.await_count == 3 and not terminal.bSending)
+				self.assertEqual(backend.messages[-1].text, "Первая\nВторая")
+				terminal.composer.text = "Черновик"
+				input.send_text("\x06")
+				await wait_until(lambda: terminal.app.layout.has_focus(terminal.search))
+				input.send_text("\r")
+				await wait_until(lambda: terminal.app.layout.has_focus(terminal.chatWindow))
+				self.assertEqual(backend.send.await_count, 3)
+				self.assertEqual(terminal.composer.text, "Черновик")
+				input.send_text("\x1b[B\r")
+				await wait_until(lambda: terminal.chatId == 2 and 2 in terminal.ready)
+				self.assertEqual(backend.send.await_count, 3)
+			finally:
+				input.send_text("\x11")
+				await asyncio.wait_for(task, 2)
+
 	async def test_f6_file_picker_ctrl_v_and_attachment_send(self):
 		with create_pipe_input() as input, tempfile.TemporaryDirectory() as directory:
 			pFile = Path(directory) / "картинка с пробелами.png"

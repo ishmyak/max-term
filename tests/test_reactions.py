@@ -9,6 +9,7 @@ from prompt_toolkit.input import create_pipe_input
 from pymax.protocol import InboundFrame, Opcode
 from pymax.exceptions import ApiError
 from pymax.types.domain.message import ReactionInfo
+from pymax.api.messages.service import MessageService
 
 from max_term.account import CAccountBackend
 from max_term.bot import CBotBackend
@@ -19,6 +20,16 @@ from test_tui import CScreenOutput
 
 def info(counters=None, own=None):
 	return ReactionInfo.model_validate({"counters": [{"reaction": key, "count": value} for key, value in (counters or {}).items()], "yourReaction": own})
+
+
+def catalog_frames():
+	return [InboundFrame(opcode=27, cmd=0, seq=1, payload={"sections": [
+		{"type": "STICKER", "reactions": [999]},
+		{"type": "REACTION", "reactions": [10, 11, 12, 13, 10]}]}),
+		InboundFrame(opcode=28, cmd=0, seq=2, payload={"animojis": [
+			{"id": 10, "emoji": "❤"}, {"id": 11, "emoji": "👍"},
+			{"id": 12, "emoji": "👎"}, {"id": 13, "emoji": "😂"},
+			{"id": 999, "emoji": "🔥"}]})]
 
 
 def wire(text="Текст", reactions=None):
@@ -36,6 +47,7 @@ class CAccountReactionTests(unittest.IsolatedAsyncioTestCase):
 		self.backend.client = MagicMock()
 		self.backend.client.is_connected = True
 		self.backend.callback = AsyncMock()
+		self.backend.client._app.invoke = AsyncMock(side_effect=catalog_frames())
 		self.service = self.backend.client._app.api.messages
 		self.service.get_reactions = AsyncMock(return_value={})
 		self.service.add_reaction = AsyncMock(return_value=info({"👍": 1}, "👍"))
@@ -44,6 +56,86 @@ class CAccountReactionTests(unittest.IsolatedAsyncioTestCase):
 
 	def tearDown(self):
 		self.temp.cleanup()
+
+	async def test_real_sdk_serializes_canonical_catalog_emoji_and_caches_catalog(self):
+		app = self.backend.client._app
+		service = MessageService(app)
+		service.get_reactions = self.service.get_reactions
+		app.api.messages = service
+		response = InboundFrame(opcode=178, cmd=0, seq=3, payload={"reactionInfo": {
+			"counters": [{"reaction": "❤", "count": 1}], "yourReaction": "❤"}})
+		app.invoke.side_effect = catalog_frames() + [response, response]
+		await self.backend.react(1, "7", "❤️")
+		self.assertEqual(self.message.ownReaction, "❤")
+		self.message.ownReaction = None
+		await self.backend.react(1, "7", "❤")
+		self.assertEqual([call.args for call in app.invoke.await_args_list], [
+			(27, {"type": "REACTION", "sync": 0}),
+			(28, {"type": "ANIMOJI", "ids": [10, 11, 12, 13]}),
+			(178, {"chatId": 1, "messageId": 7, "reaction": {"reactionType": "EMOJI", "id": "❤"}}),
+			(178, {"chatId": 1, "messageId": 7, "reaction": {"reactionType": "EMOJI", "id": "❤"}})])
+
+	async def test_concurrent_catalog_requests_share_single_successful_load(self):
+		entered, release = asyncio.Event(), asyncio.Event()
+		frames = iter(catalog_frames())
+		async def invoke(*args):
+			if args[0] == 27:
+				entered.set()
+				await release.wait()
+			return next(frames)
+		self.backend.client._app.invoke.side_effect = invoke
+		first = asyncio.create_task(self.backend.resolve_reaction("❤️"))
+		await asyncio.wait_for(entered.wait(), 1)
+		second = asyncio.create_task(self.backend.resolve_reaction("👍"))
+		try:
+			await asyncio.sleep(0)
+			self.assertEqual(self.backend.client._app.invoke.await_count, 1)
+		finally:
+			release.set()
+		self.assertEqual(await asyncio.wait_for(asyncio.gather(first, second), 1), ["❤", "👍"])
+		self.assertEqual(self.backend.client._app.invoke.await_count, 2)
+
+	async def test_catalog_failure_is_not_cached_and_next_attempt_reloads(self):
+		for nStage in (0, 1):
+			with self.subTest(stage=nStage):
+				self.backend.reactionCatalog = None
+				invoke = self.backend.client._app.invoke
+				invoke.side_effect = catalog_frames()[:nStage] + [ConnectionError("offline")]
+				with self.assertRaises(ConnectionError):
+					await self.backend.react(1, "7", "❤️")
+				self.assertIsNone(self.backend.reactionCatalog)
+				self.service.add_reaction.assert_not_awaited()
+				self.backend.callback.assert_not_awaited()
+				invoke.reset_mock(side_effect=True)
+				invoke.side_effect = catalog_frames()
+				self.assertEqual(await self.backend.resolve_reaction("❤️"), "❤")
+				self.assertEqual(invoke.await_count, 2)
+
+	async def test_empty_catalogs_report_actionable_error_without_mutation(self):
+		for frames in ([InboundFrame(opcode=27, cmd=0, seq=1, payload={"sections": []})],
+			catalog_frames()[:1] + [InboundFrame(opcode=28, cmd=0, seq=2, payload={"animojis": []})]):
+			with self.subTest(frames=frames):
+				self.backend.client._app.invoke.side_effect = frames
+				with self.assertRaisesRegex(RuntimeError, "Повторите попытку"):
+					await self.backend.react(1, "7", "❤️")
+				self.assertIsNone(self.backend.reactionCatalog)
+		self.service.add_reaction.assert_not_awaited()
+		self.backend.callback.assert_not_awaited()
+
+	async def test_unsupported_emoji_does_not_send_or_invalidate_successful_catalog(self):
+		with self.assertRaisesRegex(ValueError, "недоступна в каталоге MAX"):
+			await self.backend.react(1, "7", "🔥")
+		self.service.add_reaction.assert_not_awaited()
+		self.backend.callback.assert_not_awaited()
+		self.assertEqual(await self.backend.resolve_reaction("👍"), "👍")
+		self.assertEqual(self.backend.client._app.invoke.await_count, 2)
+
+	async def test_removal_normalizes_variation_selector_without_loading_catalog(self):
+		self.service.get_reactions.return_value = {"7": info({"❤": 1}, "❤")}
+		await self.backend.react(1, "7", "❤️")
+		self.service.remove_reaction.assert_awaited_once_with(chat_id=1, message_id=7)
+		self.backend.client._app.invoke.assert_not_awaited()
+		self.service.add_reaction.assert_not_awaited()
 
 	async def test_server_rejection_is_reported_without_callback_or_retry(self):
 		self.service.add_reaction.side_effect = ApiError(opcode=178, error="error.message.length", localized_message="Неверный идентификатор сообщения")
