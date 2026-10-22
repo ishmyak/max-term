@@ -182,7 +182,7 @@ class CTerminal:
 		self.sStatus = "Загрузка чатов…"
 		self.search = TextArea(height=1, multiline=False, prompt="Поиск: ")
 		self.search.buffer.on_text_changed += self.filter_changed
-		self.composer = TextArea(height=3, multiline=True, wrap_lines=True)
+		self.composer = TextArea(height=2, multiline=True, wrap_lines=True)
 		self.filePath = TextArea(height=1, multiline=False, prompt="Файл: ", completer=PathCompleter(expanduser=True))
 		self.history = TextArea(read_only=True, scrollbar=True, wrap_lines=True, focusable=True)
 		self.history.control = CImageHistoryControl(self.history.buffer, self.click_history, CReactionProcessor(self), self.scroll_history)
