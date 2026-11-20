@@ -253,6 +253,27 @@ class CAccountReactionTests(unittest.IsolatedAsyncioTestCase):
 			finally:
 				await backend.close()
 
+	async def test_real_dispatcher_accepts_integer_message_id_from_server(self):
+		# MAX присылает messageId как число. Раньше pymax-маппер падал с
+		# ValidationError и событие opcode=155 терялось. CReactionEventMapper
+		# приводит id к строке до валидации.
+		with tempfile.TemporaryDirectory() as directory:
+			backend = CAccountBackend(directory)
+			client = backend.client
+			await client._ensure_runtime()
+			client._app.connection._is_open = True
+			client._app.me = SimpleNamespace(contact=SimpleNamespace(id=1))
+			client.connect = AsyncMock()
+			client._app.api.messages.get_reactions = AsyncMock(return_value={"7": info({"👎": 3}, "👎")})
+			message = backend.cache_message(CMessage("7", 1, "Иван", "Текст"))
+			callback = AsyncMock()
+			try:
+				await backend.connect(callback)
+				await client._app.on_event(InboundFrame(opcode=Opcode.NOTIF_MSG_REACTIONS_CHANGED, cmd=0, seq=1, payload={"messageId": 7, "chatId": 1, "counters": [{"reaction": "👎", "count": 3}], "totalCount": 3}))
+				callback.assert_awaited_once_with(message)
+				self.assertEqual((message.reactions, message.ownReaction), ({"👎": 3}, "👎"))
+			finally:
+				await backend.close()
 
 	async def test_sdk_history_missing_reaction_info_batches_reads_and_displays_counters(self):
 		from prompt_toolkit.input import DummyInput

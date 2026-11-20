@@ -1,10 +1,14 @@
 from pymax import WebClient
 import logging
 
+from pydantic import ValidationError
+from pymax.dispatch.enums import EventType
+from pymax.dispatch.mapping import EventMapper
 from pymax.protocol.tcp import TcpProtocol
 from pymax.connection.pending import PendingRequests
 from pymax.connection.readers import WSReader
 from pymax.transport.websocket import WebSocketTransport
+from pymax.types.events import ReactionUpdateEvent
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
@@ -12,6 +16,24 @@ from websockets.exceptions import WebSocketException
 class CWebProtocol(TcpProtocol):
 	# MAX WebSocket now carries the same binary v10 frames as the TCP client.
 	pass
+
+
+class CReactionEventMapper(EventMapper):
+	# MAX присылает messageId события реакций (opcode 155) как число, а
+	# pydantic-модель pymax ожидает строку: без нормализации диспетчеризация
+	# падает с ValidationError и событие теряется, реакции других участников
+	# не обновляются. Прочие ошибки валидации не скрываем: поведение как у pymax.
+	def map(self, event_type, frame):
+		if event_type == EventType.REACTION_UPDATE and frame.payload:
+			payload = dict(frame.payload)
+			nMessageId = payload.get("messageId")
+			if isinstance(nMessageId, int):
+				payload["messageId"] = str(nMessageId)
+				try:
+					return ReactionUpdateEvent.model_validate(payload)
+				except ValidationError:
+					pass
+		return super().map(event_type, frame)
 
 
 class CPendingRequests(PendingRequests):
@@ -46,11 +68,16 @@ class CWebSocketTransport(WebSocketTransport):
 		try:
 			return await super().recv(n)
 		except WebSocketException as error:
-			logging.getLogger(__name__).warning("WebSocket MAX закрыт при получении: %s", error, exc_info=True)
+			logging.getLogger(__name__).warning("WebSocket MAX закрыт при получении: %s", error)
 			raise ConnectionError("Соединение с MAX потеряно при получении ответа.") from error
 
 
 class CWebClient(WebClient):
+	def _build_app(self):
+		app = super()._build_app()
+		app.dispatcher.mapper = CReactionEventMapper(app)
+		return app
+
 	def _build_connection(self):
 		connection = super()._build_connection()
 		connection.protocol = CWebProtocol()

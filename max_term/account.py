@@ -139,8 +139,8 @@ class CAccountBackend:
 			while not self.bClosing:
 				try:
 					await self.reconnect()
-				except (ConnectionError, OSError, EOFError, asyncio.TimeoutError):
-					logger.warning("Не удалось восстановить соединение с MAX", exc_info=True)
+				except (ConnectionError, OSError, EOFError, asyncio.TimeoutError) as error:
+					logger.warning("Не удалось восстановить соединение с MAX: %s", error)
 					self.connection_changed(False, f"MAX недоступен. Повтор подключения через {dDelay} с.")
 					await asyncio.sleep(dDelay)
 					dDelay = min(dDelay * 2, 30)
@@ -329,8 +329,8 @@ class CAccountBackend:
 				try:
 					users = await asyncio.wait_for(self.call_connected(lambda: self.client.fetch_users(batch)), 5)
 					self.cache_names(users)
-				except Exception:
-					logger.warning("Не удалось загрузить имена отправителей", exc_info=True)
+				except Exception as error:
+					logger.warning("Не удалось загрузить имена отправителей: %s", error)
 				for userId in batch:
 					if userId not in self.userNames:
 						self.nameRetryAfter[userId] = asyncio.get_running_loop().time() + 60

@@ -77,13 +77,17 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.assertEqual(self.terminal.composer.text, "")
 		self.assertIn("вторая строка", self.terminal.history.text)
 
-	async def test_history_has_one_blank_line_between_messages(self):
+	async def test_single_line_messages_are_glued_and_multiline_gets_blank_line(self):
 		await self.terminal.open_chat(1)
 		await self.terminal.receive(CMessage("new", 1, "Иван", "Ответ"))
-		self.assertIn("\n\n--:-- Иван: Ответ", self.terminal.history.text)
+		self.assertIn("\n--:-- Иван: Ответ", self.terminal.history.text)
+		self.assertNotIn("\n\n--:-- Иван: Ответ", self.terminal.history.text)
 		self.assertNotIn("[❤ 👍 👎 😂]", self.terminal.history.text)
+		self.assertEqual(self.terminal.history.document.line_count, 2)
+		await self.terminal.receive(CMessage("multi", 1, "Иван", "Строка 1\nСтрока 2"))
+		self.assertIn("\n\n--:-- Иван: Строка 1\nСтрока 2", self.terminal.history.text)
 		self.assertNotIn("\n\n\n", self.terminal.history.text)
-		self.assertEqual(self.terminal.history.document.line_count, 3)
+		self.assertEqual(self.terminal.history.document.line_count, 5)
 
 	async def test_image_picker_opens_only_current_chat_images(self):
 		await self.terminal.open_chat(1)
@@ -170,7 +174,7 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.assertEqual(sText.count("20.10.2026"), 1)
 		self.assertEqual(sText.count("21.10.2026"), 1)
 		self.assertEqual(sText.count("01.11.2026"), 1)
-		self.assertRegex(sText, r"23:00 Иван: Первое\n\n23:00 Иван: Второе")
+		self.assertRegex(sText, r"23:00 Иван: Первое\n23:00 Иван: Второе")
 		self.assertRegex(sText, r"23:00 Иван: Второе\n\n      ── 21.10.2026 ──\n\n00:00 Иван: Третье")
 
 	async def test_clipboard_image_is_staged_until_enter_and_error_keeps_draft(self):
@@ -764,6 +768,34 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 				await wait_until(lambda: terminal.history.window.render_info.last_visible_line() == terminal.history.document.line_count - 1)
 				self.assertGreater(terminal.history.window.vertical_scroll, 0)
 				self.assertTrue(terminal.app.layout.has_focus(terminal.composer))
+			finally:
+				input.send_text("\x11")
+				await asyncio.wait_for(task, 2)
+
+	async def test_click_on_composer_restores_focus_and_typing_after_click_outside(self):
+		with create_pipe_input() as input:
+			backend = CDemoBackend()
+			terminal = CTerminal(backend, "test", input=input, output=CScreenOutput())
+			task = asyncio.create_task(terminal.run())
+			async def wait_until(predicate):
+				for attempt in range(150):
+					if predicate():
+						return
+					await asyncio.sleep(0.01)
+				self.fail("Focus/click state did not reach the expected state")
+			def click(yx):
+				input.send_text(f"\x1b[<0;{yx[1] + 1};{yx[0] + 1}M\x1b[<0;{yx[1] + 1};{yx[0] + 1}m")
+			try:
+				await wait_until(lambda: 1 in terminal.ready and terminal.app.layout.has_focus(terminal.composer)
+					and terminal.history.window.render_info is not None and terminal.composer.window.render_info is not None)
+				# Клик вне поля ввода (по истории) уводит фокус.
+				click(terminal.history.window.render_info._rowcol_to_yx[0, 0])
+				await wait_until(lambda: not terminal.app.layout.has_focus(terminal.composer))
+				# Клик по полю ввода возвращает фокус и курсор: можно вводить текст.
+				click(terminal.composer.window.render_info._rowcol_to_yx[0, 0])
+				await wait_until(lambda: terminal.app.layout.has_focus(terminal.composer))
+				input.send_text("текст")
+				await wait_until(lambda: terminal.composer.text == "текст")
 			finally:
 				input.send_text("\x11")
 				await asyncio.wait_for(task, 2)

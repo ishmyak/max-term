@@ -182,7 +182,7 @@ class CTerminal:
 		self.sStatus = "Загрузка чатов…"
 		self.search = TextArea(height=1, multiline=False, prompt="Поиск: ")
 		self.search.buffer.on_text_changed += self.filter_changed
-		self.composer = TextArea(height=2, multiline=True, wrap_lines=True)
+		self.composer = TextArea(height=2, multiline=True, wrap_lines=True, focus_on_click=True)
 		self.filePath = TextArea(height=1, multiline=False, prompt="Файл: ", completer=PathCompleter(expanduser=True))
 		self.history = TextArea(read_only=True, scrollbar=True, wrap_lines=True, focusable=True)
 		self.history.control = CImageHistoryControl(self.history.buffer, self.click_history, CReactionProcessor(self), self.scroll_history)
@@ -799,11 +799,14 @@ class CTerminal:
 		lastDay = None
 		cell = self.thumbnails.cell_size() if self.thumbnails else None
 		for message in messages.values():
-			if lines:
+			day = datetime.fromtimestamp(message.timestamp / 1000).date() if message.timestamp else None
+			bDayChanged = day is not None and day != lastDay
+			# Пустая строка перед сообщением нужна, только если оно многострочное
+			# или начинается новый день; однострочные сообщения идут подряд.
+			if lines and (bDayChanged or "\n" in (message.text or "")):
 				lines.append("")
 				nOffset += 1
-			day = datetime.fromtimestamp(message.timestamp / 1000).date() if message.timestamp else None
-			if day is not None and day != lastDay:
+			if bDayChanged:
 				sDate = " " * THUMBNAIL_INDENT + day.strftime("── %d.%m.%Y ──")
 				lines.extend([sDate, ""])
 				nOffset += len(sDate) + 2
