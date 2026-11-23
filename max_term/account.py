@@ -4,7 +4,7 @@ import os
 import logging
 from pathlib import Path
 
-from .model import CChat, CImage, CMessage, safe_text, reaction_key
+from .model import CChat, CFileAttachment, CImage, CMessage, CReply, CBackendBase, safe_text, reaction_key
 
 
 from .logging_setup import configure_sdk_logging
@@ -13,7 +13,7 @@ from .logging_setup import configure_sdk_logging
 logger = logging.getLogger(__name__)
 
 
-class CAccountBackend:
+class CAccountBackend(CBackendBase):
 	def __init__(self, sStateDir, sPhone=None, sProxy=None):
 		from pymax import Client, ExtraConfig, ConsolePasswordProvider, SyncOverrides
 		pStateDir = Path(sStateDir).expanduser()
@@ -73,18 +73,74 @@ class CAccountBackend:
 				logger.exception("Ошибка выполнения запроса MAX")
 				raise
 
-	def convert(self, message, chatId=None):
-		sText = message.text or ""
-		images = []
-		for item in message.attaches or []:
+	@staticmethod
+	def collect_attachments(items, images, files, nChatId, sMessageId, sText, pins=None):
+		"""Разложить вложения по images/files; вернуть текст с маркерами."""
+		for item in items or []:
 			sType = getattr(item, "type", "вложение")
 			if sType == "PHOTO" and getattr(item, "base_url", None):
 				images.append(CImage(item.base_url))
+			elif sType == "VIDEO":
+				# Видео показываем как фото: миниатюра в чате, просмотр по клику.
+				sThumbnail = getattr(item, "thumbnail", None)
+				if sThumbnail:
+					images.append(CImage(sThumbnail, "Видео", kind="video", videoId=getattr(item, "video_id", None), chatId=nChatId, messageId=sMessageId))
+				else:
+					sText += " [VIDEO]"
+			elif sType == "CALL":
+				# Звонок: показываем трубку вместо технического маркера [CALL].
+				sText += " 📞"
+			elif sType == "CONTROL" and getattr(item, "event", None) == "pin":
+				# Закрепление сообщения: вместо служебного [CONTROL] рисуем
+				# кликабельную строку-ссылку на закреплённое сообщение.
+				pinned = getattr(item, "pinnedMessage", None) or {}
+				nPinnedId = pinned.get("id") if isinstance(pinned, dict) else None
+				if nPinnedId is not None and pins is not None:
+					pins.append(int(nPinnedId))
+				else:
+					sText += " [CONTROL]"
+			elif sType == "FILE":
+				# Файл: имя и размер показываем в чате, скачивание — по клику.
+				files.append(CFileAttachment(
+					getattr(item, "name", "") or "файл",
+					size=getattr(item, "size", 0) or 0,
+					fileId=getattr(item, "file_id", None),
+					chatId=nChatId,
+					messageId=sMessageId))
 			else:
 				sText += f" [{sType}]"
-		sSender = "Вы" if self.myUserId is not None and message.sender == self.myUserId else self.userNames.get(message.sender, str(message.sender) if message.sender is not None else "Неизвестный отправитель")
+		return sText
+
+	def convert(self, message, chatId=None):
+		sText = message.text or ""
+		images = []
+		files = []
+		pins = []
 		nChatId = message.chat_id if message.chat_id is not None else chatId
-		converted = CMessage(str(message.id), nChatId, sSender, sText.strip(), message.time or 0, images)
+		try:
+			sText = self.collect_attachments(message.attaches, images, files, nChatId, str(message.id), sText, pins)
+		except Exception:
+			# Сообщение не должно теряться из-за одного битого вложения:
+			# логируем и продолжаем без него.
+			logger.exception("Не удалось разобрать вложения сообщения id=%s", message.id)
+		link = getattr(message, "link", None)
+		if link is not None and getattr(link, "type", None) == "FORWARD":
+			# Пересланные вложения показываем как свои: миниатюры и превью
+			# в чате, просмотр/скачивание по координатам текущего сообщения
+			# (MAX отдаёт ссылки видео/файла по пересланному id).
+			source = getattr(link, "message", None)
+			if source is not None and getattr(source, "id", None) is not None:
+				try:
+					sText = self.collect_attachments(source.attaches, images, files, nChatId, str(message.id), sText, pins)
+				except Exception:
+					logger.exception("Не удалось разобрать пересланные вложения сообщения id=%s", message.id)
+		sSender = "Вы" if self.myUserId is not None and message.sender == self.myUserId else self.userNames.get(message.sender, str(message.sender) if message.sender is not None else "Неизвестный отправитель")
+		converted = CMessage(str(message.id), nChatId, sSender, sText.strip(), message.time or 0, images, files, pins=pins)
+		if link is not None and getattr(link, "type", None) == "REPLY":
+			source = getattr(link, "message", None)
+			if source is not None and getattr(source, "id", None) is not None:
+				sSource = self.userNames.get(source.sender, str(source.sender) if source.sender is not None else "Неизвестный отправитель")
+				converted.reply = CReply(str(source.id), sSource, source.text or "")
 		info = getattr(message, "reaction_info", None)
 		if info is not None:
 			self.merge_reactions(converted, info)
@@ -97,7 +153,7 @@ class CAccountBackend:
 		async def on_message(message, client):
 			async with self.reactionSyncLock:
 				nVersion = self.nReactionVersion
-				await self.load_names([message.sender])
+				await self.load_names(list(self.reply_senders([message])))
 				converted = await self.hydrate_reactions([message], message.chat_id)
 				message = self.cache_message(converted[0], nVersion)
 			await self.deliver(message)
@@ -190,6 +246,14 @@ class CAccountBackend:
 
 	def merge_reactions(self, message, info):
 		fields = self.reaction_fields(info)
+		# Сервер после снятия реакции присылает пустой объект реакций
+		# (ReactionInfo.model_validate({}) без модельных полей): это значит
+		# «реакций нет», а не «данных нет». Иначе ownReaction залипает после
+		# снятия, даже после refresh_reactions.
+		if info is not None and not fields:
+			message.reactions = {}
+			message.ownReaction = None
+			return
 		if "counters" in fields:
 			message.reactions = {item.reaction: item.count for item in info.counters if item.count > 0}
 		if "your_reaction" in fields:
@@ -265,7 +329,7 @@ class CAccountBackend:
 				self.reactionCatalog = catalog
 			sCanonical = self.reactionCatalog.get(reaction_key(sReaction))
 			if sCanonical is None:
-				raise ValueError("Эта реакция недоступна в каталоге MAX.")
+				raise ValueError(f"Реакция {sReaction} недоступна в каталоге MAX.")
 			return sCanonical
 
 	async def react(self, chatId, messageId, sReaction):
@@ -286,6 +350,35 @@ class CAccountBackend:
 			else:
 				self.update_reactions(message, info)
 			await self.callback(message)
+
+	async def video_url(self, image):
+		"""Прямой URL видео для просмотра: запрашивается у MAX по клику."""
+		if getattr(image, "kind", "image") != "video" or not getattr(image, "videoId", None):
+			raise ValueError("Вложение не является видео.")
+		if image.chatId is None or image.messageId is None:
+			raise ValueError("Для видео вложения нет данных чата. Обновите историю.")
+		request = await self.call_connected(lambda: self.client.get_video_by_id(
+			chat_id=image.chatId, message_id=int(image.messageId), video_id=image.videoId))
+		if request is None or not getattr(request, "url", None):
+			# Внешние видео (страницы плеера MAX/встроенные источники) приходят
+			# без прямого url; mpv такие ссылки не воспроизводит — ошибка должна
+			# объяснять это, а не выглядеть как сбой сети.
+			if getattr(request, "external", None):
+				raise RuntimeError("Это внешняя ссылка на видео (страница плеера); просмотр поддерживается только для прямых ссылок на файлы.")
+			raise RuntimeError("MAX не вернул ссылку на видео. Обновите историю чата.")
+		return request.url
+
+	async def file_url(self, file):
+		"""Прямой URL файла для скачивания: запрашивается у MAX по клику."""
+		if getattr(file, "kind", "image") != "file" or not getattr(file, "fileId", None):
+			raise ValueError("Вложение не является файлом.")
+		if file.chatId is None or file.messageId is None:
+			raise ValueError("Для файлового вложения нет данных чата. Обновите историю.")
+		request = await self.call_connected(lambda: self.client.get_file_by_id(
+			chat_id=file.chatId, message_id=int(file.messageId), file_id=file.fileId))
+		if request is None or not getattr(request, "url", None):
+			raise RuntimeError("MAX не вернул ссылку на файл. Обновите историю чата.")
+		return request.url
 
 	async def deliver(self, message, nVersion=None):
 		message = self.cache_message(message, nVersion)
@@ -349,15 +442,26 @@ class CAccountBackend:
 		async with self.reactionSyncLock:
 			nHistoryVersion = self.nReactionVersion
 			messages = await self.call_connected(lambda: self.client.fetch_history(chat_id=chatId, backward=nCount))
-			await self.load_names(message.sender for message in messages)
+			await self.load_names(list(self.reply_senders(messages)))
 			converted = await self.hydrate_reactions(messages, chatId)
 			return sorted((self.cache_message(message, nHistoryVersion) for message in converted), key=lambda message: message.timestamp)
 
-	async def send(self, chatId, sText, attachments=()):
+	@staticmethod
+	def reply_senders(messages):
+		"""Отправители сообщений и авторы исходников их reply-ответов."""
+		for message in messages:
+			yield message.sender
+			link = getattr(message, "link", None)
+			if link is not None and getattr(link, "type", None) == "REPLY" and getattr(link, "message", None) is not None:
+				yield link.message.sender
+
+	async def send(self, chatId, sText, attachments=(), replyTo=None):
 		options = {}
 		if attachments:
 			from pymax import Photo
 			options["attachments"] = [Photo(path=str(item.path)) for item in attachments]
+		if replyTo is not None:
+			options["reply_to"] = int(replyTo)
 		async def send():
 			if attachments:
 				from .uploads import CPhotoUploadService

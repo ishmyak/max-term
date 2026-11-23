@@ -2,12 +2,23 @@ import asyncio
 import base64
 import logging
 from collections import defaultdict, OrderedDict
-from dataclasses import replace
+from dataclasses import dataclass, replace
+
+
+@dataclass
+class CAttachmentChoice:
+	"""Вариант пикера вложений: само вложение и строка-метка."""
+	attachment: object
+	label: str
 from datetime import datetime
 import os
 import re
 import shutil
 import webbrowser
+
+# Единый текст подсказок футера: тесты завязаны на «F2: вложения»,
+# изменения раскладки клавиш правятся здесь, а не в layout-выражении.
+FOOTER_HINTS = " F2: вложения · F3: панели · F6: файл · Ctrl+V: вставить · Tab: панели · ↑↓ Enter: чат · Ctrl+F: поиск · PgUp/PgDn: история · Alt+R: ответ · F4: 100 сообщений · F5: обновить · Ctrl+Q: выход"
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.application.current import get_app
@@ -27,7 +38,8 @@ from prompt_toolkit.styles import Style
 from prompt_toolkit.layout.processors import Processor, Transformation
 from prompt_toolkit.widgets import Frame, TextArea
 
-from .model import CChat, format_message, safe_text, REACTIONS, reaction_key
+from .history_render import build_history
+from .model import CChat, file_marker, format_message, safe_text, REACTIONS, reaction_key
 from .outgoing import CClipboard, COutgoingImages
 from .logging_setup import get_log_path, get_error_revision
 from .thumbnails import CThumbnailRenderer, THUMBNAIL_COLUMNS, THUMBNAIL_INDENT
@@ -77,6 +89,8 @@ class CReactionProcessor(Processor):
 		nEnd = nOffset + len(ti.document.lines[ti.lineno])
 		ranges = [(nStart, nStop) for nStart, nStop in self.terminal.ownReactionRanges if nStart < nEnd and nStop > nOffset]
 		links = [(nStart, nStop) for nStart, nStop, sUrl in self.terminal.linkRanges if nStart < nEnd and nStop > nOffset]
+		replies = [(nStart, nStop) for nStart, nStop, *_ in self.terminal.replyLineRanges if nStart < nEnd and nStop > nOffset]
+		pins = [(nStart, nStop) for nStart, nStop, *_ in self.terminal.pinnedRanges if nStart < nEnd and nStop > nOffset]
 		fragments = []
 		sourceToDisplay = []
 		displayToSource = []
@@ -87,7 +101,9 @@ class CReactionProcessor(Processor):
 				bOwn = any(nStart <= nOffset < nEnd for nStart, nEnd in ranges)
 				sDisplay = display_character(character)
 				bLink = any(nStart <= nOffset < nStop for nStart, nStop in links)
-				fragments.append((sStyle + (" class:reaction.own" if bOwn else "") + (" class:link" if bLink else ""), sDisplay))
+				bReply = any(nStart <= nOffset < nStop for nStart, nStop in replies)
+				bPin = any(nStart <= nOffset < nStop for nStart, nStop in pins)
+				fragments.append((sStyle + (" class:reaction.own" if bOwn else "") + (" class:reply" if bReply else "") + (" class:pin" if bPin else "") + (" class:link" if bLink else ""), sDisplay))
 				displayToSource.extend([nSource] * len(sDisplay))
 				nSource += 1
 				nOffset += 1
@@ -166,11 +182,16 @@ class CTerminal:
 		self.nImageIndex = 0
 		self.imageChoices = []
 		self.imageRanges = []
+		self.fileRanges = []
 		self.reactionRanges = []
 		self.senderRanges = []
 		self.linkRanges = []
 		self.reactionSelector = None
 		self.ownReactionRanges = []
+		self.replyLineRanges = []
+		self.replyButtonRanges = []
+		self.pinnedRanges = []
+		self.replyTarget = None
 		self.thumbnailRanges = []
 		self.thumbnailRows = []
 		self.nThumbnailVersion = -1
@@ -194,7 +215,7 @@ class CTerminal:
 		imagePicker = Frame(HSplit([
 			Window(FormattedTextControl(" ↑↓: выбрать · Enter: открыть в kitty · Esc: закрыть"), height=1),
 			Window(self.imageControl, wrap_lines=False, ignore_content_width=True),
-		]), title="Картинки открытого чата", style="class:image-picker")
+		]), title="Вложения открытого чата", style="class:image-picker")
 		filePicker = Frame(HSplit([
 			self.filePath,
 			Window(FormattedTextControl(" Enter: прикрепить · Tab: дополнить путь · Esc: отмена"), height=1),
@@ -204,7 +225,12 @@ class CTerminal:
 		chatFrame = Frame(chatBody, title=[("", "Чаты", self.hide_chats)])
 		self.emojiControl = FormattedTextControl(self.emoji_fragments)
 		self.emojiWindow = Window(self.emojiControl, height=1, wrap_lines=False)
-		composerBody = HSplit([self.composer, self.emojiWindow])
+		composerBody = HSplit([
+			ConditionalContainer(Window(FormattedTextControl(self.reply_banner_text), height=1, style="class:reply.banner"),
+				filter=Condition(lambda: self.replyTarget is not None)),
+			self.composer,
+			self.emojiWindow,
+		])
 		composerFrame = Frame(composerBody, title="Сообщение · Enter: отправить · Alt+Enter: новая строка")
 		self.leftPane = HSplit([DynamicContainer(lambda: chatBody if self.nLayoutMode == 2 else chatFrame)], width=Dimension(weight=1))
 		self.rightPane = HSplit([
@@ -219,7 +245,7 @@ class CTerminal:
 			VSplit([ConditionalContainer(self.leftPane, filter=Condition(lambda: self.bChatsVisible)), self.rightPane]),
 			ConditionalContainer(HSplit([
 				Window(FormattedTextControl(lambda: single_line(self.sStatus)), height=1, style="class:status"),
-				Window(FormattedTextControl(" F2: картинки · F3: панели · F6: файл · Ctrl+V: вставить · Tab: панели · ↑↓ Enter: чат · Ctrl+F: поиск · PgUp/PgDn: история · F4: 100 сообщений · F5: обновить · Ctrl+Q: выход"), height=1, style="class:footer"),
+				Window(FormattedTextControl(FOOTER_HINTS), height=1, style="class:footer"),
 			]), filter=Condition(lambda: self.bChromeVisible)),
 		]), floats=[Float(left=2, right=2, top=2, bottom=2,
 			content=ConditionalContainer(imagePicker, filter=Condition(lambda: self.bImagePickerOpen))),
@@ -237,6 +263,9 @@ class CTerminal:
 			"frame.label": "#5fd7ff bold",
 			"image-picker": "bg:#263544 #ffffff",
 			"reaction.own": "bg:#666666 #ffffff",
+			"reply": "fg:#8fb3d9",
+			"pin": "fg:#d7af5f",
+			"reply.banner": "bg:#263544 fg:#8fb3d9",
 			"link": "underline",
 			"error.indicator": "fg:#ff0000 bg:default bold",
 			"scrollbar.track": "bg:default #888888",
@@ -289,11 +318,46 @@ class CTerminal:
 					wrapped[handler] = on_mouse
 				handlers[nY][nX] = wrapped[handler]
 
-	async def prepare_thumbnail(self, image):
+	def reply_banner_text(self):
+		target = self.replyTarget
+		if target is None:
+			return ""
+		return f"↩ Ответ на сообщение от {single_line(target.sender)}: {single_line(target.text)[:120]} · Esc: отменить"
+
+	def set_reply_target(self, message):
+		self.replyTarget = message
+		self.reactionSelector = None
+		self.app.layout.focus(self.composer)
+		self.render_history()
+		self.app.invalidate()
+		self.set_status(f"Ответ на сообщение от {single_line(message.sender)} · Enter: отправить · Esc: отменить")
+
+	def reply_to_last(self):
+		messages = self.messages.get(self.chatId, {})
+		if self.chatId is None or not messages:
+			self.set_status("Нет сообщений для ответа: откройте чат и дождитесь истории")
+			return
+		message = max(messages.values(), key=lambda item: item.timestamp)
+		self.set_reply_target(message)
+
+	def cancel_reply(self):
+		if self.replyTarget is None:
+			return False
+		self.replyTarget = None
+		self.reactionSelector = None
+		self.render_history()
+		self.set_status("Ответ отменён. Enter: отправить обычное сообщение")
+		return True
+
+	def _image_viewer(self):
+		"""Единая фабрика просмотрщика вложений (картинки/видео/файлы)."""
 		if self.imageViewer is None:
 			from .images import CImageViewer
 			self.imageViewer = CImageViewer(self.sImageProxy, self.sImageCaFile)
-		return await self.imageViewer.thumbnail(image)
+		return self.imageViewer
+
+	async def prepare_thumbnail(self, image):
+		return await self._image_viewer().thumbnail(image)
 
 	def render_thumbnails(self, app):
 		info = self.history.window.render_info
@@ -427,6 +491,8 @@ class CTerminal:
 
 		@bindings.add("escape")
 		def focus_chats(event):
+			if self.cancel_reply():
+				return
 			if self.bFilePickerOpen:
 				self.close_file_picker()
 				return
@@ -435,6 +501,10 @@ class CTerminal:
 				return
 			self.show_chats()
 			event.app.layout.focus(self.chatWindow)
+
+		@bindings.add("escape", "r")
+		def reply_to_last_message(event):
+			self.reply_to_last()
 
 		@bindings.add("enter", filter=has_focus(self.search))
 		def search_done(event):
@@ -613,13 +683,13 @@ class CTerminal:
 
 	def image_fragments(self):
 		fragments = []
-		for nIndex, (image, sLabel) in enumerate(self.imageChoices):
+		for nIndex, choice in enumerate(self.imageChoices):
 			def on_mouse(event, nRow=nIndex):
 				if event.event_type == MouseEventType.MOUSE_UP:
 					self.nImageIndex = nRow
 					self.spawn(self.open_image())
 			sStyle = "class:chat.highlight" if nIndex == self.nImageIndex else ""
-			fragments.append((sStyle, sLabel, on_mouse))
+			fragments.append((sStyle, choice.label, on_mouse))
 			if nIndex < len(self.imageChoices) - 1:
 				fragments.append(("", "\n"))
 		return fragments
@@ -635,10 +705,14 @@ class CTerminal:
 		self.imageChoices = []
 		for message in self.messages.get(self.chatId, {}).values():
 			for nIndex, image in enumerate(message.images):
-				sLabel = f"{len(self.imageChoices) + 1}. {format_message(message)[:5]} {single_line(message.sender)}: {single_line(message.text)[:70]} · картинка {nIndex + 1}"
-				self.imageChoices.append((image, sLabel))
+				sKind = "видео" if image.kind == "video" else "картинка"
+				sLabel = f"{len(self.imageChoices) + 1}. {format_message(message)[:5]} {single_line(message.sender)}: {single_line(message.text)[:70]} · {sKind} {nIndex + 1}"
+				self.imageChoices.append(CAttachmentChoice(image, sLabel))
+			for nIndex, file in enumerate(message.files):
+				sLabel = f"{len(self.imageChoices) + 1}. {format_message(message)[:5]} {single_line(message.sender)}: {single_line(message.text)[:70]} · файл {nIndex + 1}"
+				self.imageChoices.append(CAttachmentChoice(file, sLabel))
 		if not self.imageChoices:
-			self.set_status("В загруженной истории этого чата картинок нет. F4: загрузить больше сообщений.")
+			self.set_status("В загруженной истории этого чата нет вложений. F4: загрузить больше сообщений.")
 			return
 		self.nImageIndex = len(self.imageChoices) - 1
 		self.bImagePickerOpen = True
@@ -689,15 +763,29 @@ class CTerminal:
 				self.reactionSelector = None if self.reactionSelector == key else key
 				self.render_history()
 				return True
+		for nStart, nEnd, chatId, messageId in self.replyButtonRanges:
+			if nStart <= nIndex < nEnd:
+				message = self.messages.get(chatId, {}).get(messageId)
+				if message is not None:
+					self.set_reply_target(message)
+				return True
 		for nStart, nEnd, chatId, messageId, sReaction in self.reactionRanges:
 			if nStart <= nIndex < nEnd:
 				self.reactionSelector = None
 				self.render_history()
 				self.spawn(self.react(chatId, messageId, sReaction))
 				return True
+		for nStart, nEnd, chatId, messageId, nPinnedId in self.pinnedRanges:
+			if nStart <= nIndex < nEnd:
+				self.open_pinned(chatId, nPinnedId)
+				return True
 		for nStart, nEnd, sUrl in self.linkRanges:
 			if nStart <= nIndex < nEnd:
 				self.spawn(self.open_link(sUrl))
+				return True
+		for nStart, nEnd, file in self.fileRanges:
+			if nStart <= nIndex < nEnd:
+				self.spawn(self.open_attachment(file))
 				return True
 		return self.click_history_image(nIndex)
 
@@ -706,9 +794,27 @@ class CTerminal:
 			raise RuntimeError("Не удалось открыть ссылку в браузере")
 		self.set_status("Ссылка открыта в браузере")
 
+	def open_pinned(self, chatId, nPinnedId):
+		"""Перейти к закреплённому сообщению по клику на строку-ссылку."""
+		sPinnedKey = str(nPinnedId)
+		message = self.messages.get(chatId, {}).get(sPinnedKey)
+		if message is None:
+			self.set_status("Закреплённое сообщение не загружено. F4: загрузить больше сообщений.")
+			return
+		for nStart, nEnd, sChatId, sMessageId in self.senderRanges:
+			if sChatId == chatId and sMessageId == sPinnedKey:
+				nRow, _ = self.history.document.translate_index_to_position(nStart)
+				window = self.history.window
+				window.vertical_scroll, window.vertical_scroll_2 = nRow, 0
+				self.history.buffer.cursor_position = self.history.document.translate_row_col_to_index(nRow, 0)
+				self.set_status(f"Закреплённое сообщение от {single_line(message.sender)}")
+				self.app.invalidate()
+				return
+		# Сообщение есть в истории, но отрендерено не было — это не должно
+		# случаться (рендер покрывает всю историю), но оставляем статус.
+		self.set_status("Закреплённое сообщение не найдено. F4: загрузить больше сообщений.")
+
 	async def react(self, chatId, messageId, sReaction):
-		if not hasattr(self.backend, "react"):
-			raise NotImplementedError("Реакции недоступны в этом режиме.")
 		await self.backend.react(chatId, messageId, sReaction)
 		self.set_status("Реакции обновлены")
 
@@ -725,18 +831,34 @@ class CTerminal:
 		if image is None:
 			if not self.bImagePickerOpen or not self.imageChoices:
 				return
-			image, sLabel = self.imageChoices[self.nImageIndex]
+			image = self.imageChoices[self.nImageIndex].attachment
 		self.close_image_picker()
 		self.bOpeningImage = True
-		self.set_status("Загружаю картинку для просмотра в kitty…")
 		try:
-			if self.imageViewer is None:
-				from .images import CImageViewer
-				self.imageViewer = CImageViewer(self.sImageProxy, self.sImageCaFile)
-			await self.imageViewer.open(image)
-			self.set_status("Картинка открыта поверх чата: щёлкните по ней или нажмите любую клавишу для закрытия.")
+			viewer = self._image_viewer()
+			if image.kind == "file":
+				await self.open_attachment(image)
+			elif image.kind == "video":
+				self.set_status("Получаю ссылку на видео…")
+				sUrl = await self.backend.video_url(image)
+				self.set_status("Загружаю видео для просмотра…")
+				sWhere = await viewer.open_video(sUrl, image)
+				self.set_status(f"Видео открыто {sWhere}. Закройте плеер, чтобы продолжить.")
+			else:
+				self.set_status("Загружаю картинку для просмотра в kitty…")
+				await viewer.open(image)
+				self.set_status("Картинка открыта поверх чата: щёлкните по ней или нажмите любую клавишу для закрытия.")
 		finally:
 			self.bOpeningImage = False
+
+	async def open_attachment(self, file):
+		"""Скачать файловое вложение в папку загрузок."""
+		viewer = self._image_viewer()
+		self.set_status("Получаю ссылку на файл…")
+		sUrl = await self.backend.file_url(file)
+		self.set_status(f"Скачиваю {single_line(file.name)}…")
+		pSaved = await viewer.download_file(sUrl, file.name)
+		self.set_status(f"Файл сохранён: {pSaved}")
 
 	def spawn(self, coroutine):
 		async def guarded():
@@ -787,96 +909,26 @@ class CTerminal:
 
 	def render_history(self, bScrollToEnd=False):
 		messages = self.messages.get(self.chatId, {})
-		lines = []
-		self.imageRanges = []
-		self.thumbnailRanges = []
-		self.thumbnailRows = []
-		self.senderRanges = []
-		self.linkRanges = []
-		self.reactionRanges = []
-		self.ownReactionRanges = []
-		nOffset = 0
-		lastDay = None
 		cell = self.thumbnails.cell_size() if self.thumbnails else None
-		for message in messages.values():
-			day = datetime.fromtimestamp(message.timestamp / 1000).date() if message.timestamp else None
-			bDayChanged = day is not None and day != lastDay
-			# Пустая строка перед сообщением нужна, только если оно многострочное
-			# или начинается новый день; однострочные сообщения идут подряд.
-			if lines and (bDayChanged or "\n" in (message.text or "")):
-				lines.append("")
-				nOffset += 1
-			if bDayChanged:
-				sDate = " " * THUMBNAIL_INDENT + day.strftime("── %d.%m.%Y ──")
-				lines.extend([sDate, ""])
-				nOffset += len(sDate) + 2
-				lastDay = day
-			sSender = single_line(message.sender) or "Неизвестный отправитель"
-			sLine = format_message(replace(message, sender=sSender, images=[] if self.thumbnails else message.images))
-			nSenderEnd = 6 + len(sSender) + 1
-			self.senderRanges.append((nOffset + 6, nOffset + nSenderEnd, message.chatId, message.id))
-			if self.reactionSelector == (message.chatId, message.id):
-				# A text heart keeps terminal and prompt_toolkit cell widths aligned.
-				sControls = "[" + " ".join(reaction_key(item) for item in REACTIONS) + "]"
-				sLine = sLine[:nSenderEnd] + " " + sControls + sLine[nSenderEnd:]
-				nStart = nOffset + nSenderEnd + 2
-				for sReaction in REACTIONS:
-					self.reactionRanges.append((nStart, nStart + len(reaction_key(sReaction)), message.chatId, message.id, sReaction))
-					nStart += len(reaction_key(sReaction)) + 1
-			for match in re.finditer(r"https?://[^\s<>\"'«»]+", sLine[nSenderEnd:], re.IGNORECASE):
-				sUrl = match.group().rstrip(".,;:!?")
-				for sOpen, sClose in (("(", ")"), ("[", "]"), ("{", "}")):
-					while sUrl.endswith(sClose) and sUrl.count(sClose) > sUrl.count(sOpen):
-						sUrl = sUrl[:-1]
-				if sUrl.lower() not in ("http://", "https://"):
-					nStart = nOffset + nSenderEnd + match.start()
-					self.linkRanges.append((nStart, nStart + len(sUrl), sUrl))
-			markers = [] if self.thumbnails else [f"[Картинка {nIndex + 1} · F2]" for nIndex in range(len(message.images))]
-			nStart = nOffset + len(sLine) - len(" ".join(markers))
-			for sMarker, image in zip(markers, message.images):
-				self.imageRanges.append((nStart, nStart + len(sMarker), image))
-				nStart += len(sMarker) + 1
-			lines.append(sLine)
-			nOffset += len(sLine) + 1
-			if self.thumbnails:
-				rows = []
-				row = []
-				nColumn = THUMBNAIL_INDENT
-				for image in message.images:
-					nWidth = self.thumbnails.columns(image, cell)
-					if row and nColumn + nWidth >= self.nThumbnailWidth:
-						rows.append(row)
-						row = []
-						nColumn = THUMBNAIL_INDENT
-					row.append((image, nColumn, nWidth))
-					nColumn += nWidth + 1
-				if row:
-					rows.append(row)
-				for row in rows:
-					nLineWidth = row[-1][1] + row[-1][2]
-					for image, nColumn, nWidth in row:
-						nStart = nOffset + nColumn
-						self.thumbnailRows.append((nStart, image))
-						for nRow in range(2):
-							nRowStart = nStart + nRow * (nLineWidth + 1)
-							self.thumbnailRanges.append((nRowStart, nRowStart + nWidth, image))
-					lines.extend([" " * nLineWidth] * 2)
-					nOffset += (nLineWidth + 1) * 2
-			items = [(sReaction, nCount) for sReaction, nCount in message.reactions.items() if nCount > 0]
-			if items:
-				labels = [single_line(reaction_key(sReaction)) + " " + str(nCount) for sReaction, nCount in items]
-				sReactions = " ".join(labels)
-				lines.append(sReactions)
-				nStart = nOffset
-				for (sReaction, nCount), sLabel in zip(items, labels):
-					self.reactionRanges.append((nStart, nStart + len(sLabel), message.chatId, message.id, sReaction))
-					if reaction_key(sReaction) == reaction_key(message.ownReaction):
-						self.ownReactionRanges.append((nStart, nStart + len(sLabel)))
-					nStart += len(sLabel) + 1
-				nOffset += len(sReactions) + 1
-		sText = "\n".join(lines)
-		if not sText:
-			sText = "Загрузка сообщений…" if self.chatId in self.loading else "Сообщений пока нет."
+		layout = build_history(
+			messages.values(),
+			column_width=lambda image: self.thumbnails.columns(image, cell) if self.thumbnails else 0,
+			bThumbnails=bool(self.thumbnails),
+			bLoading=self.chatId in self.loading,
+			nThumbnailWidth=self.nThumbnailWidth,
+			reactionSelector=self.reactionSelector)
+		self.imageRanges = layout.imageRanges
+		self.thumbnailRanges = layout.thumbnailRanges
+		self.thumbnailRows = layout.thumbnailRows
+		self.fileRanges = layout.fileRanges
+		self.senderRanges = layout.senderRanges
+		self.linkRanges = layout.linkRanges
+		self.reactionRanges = layout.reactionRanges
+		self.ownReactionRanges = layout.ownReactionRanges
+		self.replyLineRanges = layout.replyLineRanges
+		self.replyButtonRanges = layout.replyButtonRanges
+		self.pinnedRanges = layout.pinnedRanges
+		sText = layout.text
 		nPosition = self.history.buffer.cursor_position
 		bAtEnd = nPosition == len(self.history.text)
 		nPosition = len(sText) if bScrollToEnd or bAtEnd else min(nPosition, len(sText))
@@ -958,6 +1010,7 @@ class CTerminal:
 			raise ValueError("Чат не найден")
 		if self.chatId != chatId:
 			self.reactionSelector = None
+			self.replyTarget = None
 			if self.chatId is not None:
 				self.drafts[self.chatId] = self.composer.text
 			self.chatId = chatId
@@ -998,18 +1051,21 @@ class CTerminal:
 		self.bSending = True
 		self.set_status("Отправка…")
 		try:
+			replyTarget = self.replyTarget
 			if attachments:
-				await self.backend.send(chatId, sText, attachments=attachments)
+				await self.backend.send(chatId, sText, attachments=attachments, replyTo=replyTarget.id if replyTarget is not None else None)
 			else:
-				await self.backend.send(chatId, sText)
+				await self.backend.send(chatId, sText, replyTo=replyTarget.id if replyTarget is not None else None)
 			self.attachmentDrafts[chatId] = [item for item in self.attachmentDrafts.get(chatId, []) if item not in attachments]
 			if self.chatId == chatId:
+				if replyTarget is not None:
+					self.replyTarget = None
 				self.render_history(True)
 			if self.chatId == chatId and self.composer.text == sText:
 				self.composer.buffer.reset()
 			elif self.drafts.get(chatId) == sText:
 				self.drafts[chatId] = ""
-			self.set_status("Сообщение отправлено")
+			self.set_status("Ответ отправлен" if replyTarget is not None else "Сообщение отправлено")
 		finally:
 			self.bSending = False
 

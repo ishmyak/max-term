@@ -14,7 +14,7 @@ from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 
-from max_term.model import CDemoBackend, CImage, CMessage, format_message, safe_text
+from max_term.model import CDemoBackend, CBackendBase, CFileAttachment, CImage, CMessage, file_size_label, format_message, safe_text
 from max_term.tui import CTerminal
 from max_term.thumbnails import CThumbnailRenderer
 
@@ -82,7 +82,7 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		await self.terminal.receive(CMessage("new", 1, "Иван", "Ответ"))
 		self.assertIn("\n--:-- Иван: Ответ", self.terminal.history.text)
 		self.assertNotIn("\n\n--:-- Иван: Ответ", self.terminal.history.text)
-		self.assertNotIn("[❤ 👍 👎 😂]", self.terminal.history.text)
+		self.assertNotIn("[↩ ❤ 👍 👎 🤣]", self.terminal.history.text)
 		self.assertEqual(self.terminal.history.document.line_count, 2)
 		await self.terminal.receive(CMessage("multi", 1, "Иван", "Строка 1\nСтрока 2"))
 		self.assertIn("\n\n--:-- Иван: Строка 1\nСтрока 2", self.terminal.history.text)
@@ -106,6 +106,106 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.assertEqual(self.terminal.composer.text, "Черновик")
 		self.assertFalse(self.terminal.bImagePickerOpen)
 		self.assertIn("поверх чата", self.terminal.sStatus)
+
+	async def test_video_marker_picker_and_open_use_external_player_path(self):
+		await self.terminal.open_chat(1)
+		video = CImage("https://cdn.example/thumb.jpg", "Видео", kind="video", videoId=7, chatId=1, messageId="9")
+		await self.terminal.receive(CMessage("video", 1, "Иван", "Ролик", 1000, [video]))
+		self.assertIn("[Видео 1 · F2]", self.terminal.history.text)
+		self.assertNotIn("[Картинка 1 · F2]", self.terminal.history.text)
+		self.assertTrue(any(image is video for nStart, nEnd, image in self.terminal.imageRanges))
+		self.terminal.show_image_picker()
+		self.assertEqual(len(self.terminal.imageChoices), 1)
+		self.assertIn("· видео 1", self.terminal.imageChoices[0].label)
+		self.backend.video_url = AsyncMock(return_value="https://cdn.example/video.mp4")
+		self.terminal.imageViewer = MagicMock()
+		self.terminal.imageViewer.open_video = AsyncMock(return_value="в kitty-оверлее (mpv)")
+		await self.terminal.open_image()
+		self.backend.video_url.assert_awaited_once_with(video)
+		self.terminal.imageViewer.open_video.assert_awaited_once_with("https://cdn.example/video.mp4", video)
+		self.terminal.imageViewer.open.assert_not_called()
+		self.assertIn("Видео открыто в kitty-оверлее", self.terminal.sStatus)
+
+	async def test_file_marker_picker_and_download(self):
+		await self.terminal.open_chat(1)
+		file = CFileAttachment("отчёт.pdf", size=2048, fileId=7, chatId=1, messageId="9", url="https://cdn.example/отчёт.pdf")
+		await self.terminal.receive(CMessage("file", 1, "Иван", "Документы", 1000, files=[file]))
+		self.assertIn("📎 отчёт.pdf", self.terminal.history.text)
+		self.assertTrue(any(item is file for nStart, nEnd, item in self.terminal.fileRanges))
+		self.terminal.show_image_picker()
+		self.assertEqual(len(self.terminal.imageChoices), 1)
+		self.assertIn("· файл 1", self.terminal.imageChoices[0].label)
+		self.backend.file_url = AsyncMock(return_value="https://cdn.example/отчёт.pdf")
+		self.terminal.imageViewer = MagicMock()
+		self.terminal.imageViewer.download_file = AsyncMock(return_value=Path("/home/user/Загрузки/отчёт.pdf"))
+		await self.terminal.open_image()
+		self.backend.file_url.assert_awaited_once_with(file)
+		self.terminal.imageViewer.download_file.assert_awaited_once_with("https://cdn.example/отчёт.pdf", "отчёт.pdf")
+		self.terminal.imageViewer.open.assert_not_called()
+		self.assertIn("Файл сохранён", self.terminal.sStatus)
+		self.assertIn("отчёт.pdf", self.terminal.sStatus)
+
+	async def test_image_and_file_markers_share_message_click_ranges(self):
+		await self.terminal.open_chat(1)
+		image = CImage("https://cdn.example/x.png")
+		file = CFileAttachment("doc.pdf", size=1024, fileId=7, chatId=1, messageId="9", url="https://cdn.example/doc.pdf")
+		await self.terminal.receive(CMessage("mixed", 1, "Иван", "Подпись", 1000, [image], [file]))
+		sText = self.terminal.history.text
+		self.assertIn("[Картинка 1 · F2]", sText)
+		self.assertIn("[📎 doc.pdf (1 КБ) · F2]", sText)
+		for nStart, nEnd, item in self.terminal.imageRanges:
+			self.assertEqual(sText[nStart:nEnd], "[Картинка 1 · F2]")
+		for nStart, nEnd, item in self.terminal.fileRanges:
+			self.assertEqual(sText[nStart:nEnd], "[📎 doc.pdf (1 КБ) · F2]")
+		self.terminal.spawn = MagicMock(side_effect=lambda coroutine: coroutine.close())
+		self.terminal.open_image = AsyncMock()
+		self.terminal.open_attachment = AsyncMock()
+		nImageStart, nImageEnd, _ = self.terminal.imageRanges[0]
+		self.assertTrue(self.terminal.click_history(nImageStart + 3))
+		self.terminal.open_image.assert_called_once_with(image)
+		nFileStart, nFileEnd, _ = self.terminal.fileRanges[0]
+		self.assertTrue(self.terminal.click_history(nFileStart + 3))
+		self.terminal.open_attachment.assert_called_once_with(file)
+
+	async def test_pinned_control_renders_clickable_reference_and_scrolls_to_message(self):
+		await self.terminal.open_chat(1)
+		await self.terminal.receive(CMessage("pinner", 1, "Иван", "", 1000, pins=[42]))
+		await self.terminal.receive(CMessage("42", 1, "Пётр", "Закреплённый текст", 2000))
+		sText = self.terminal.history.text
+		self.assertIn("📌 Закреплённое сообщение", sText)
+		nStart, nEnd, nChatId, sMessageId, nPinnedId = self.terminal.pinnedRanges[0]
+		self.assertEqual((nChatId, sMessageId, nPinnedId), (1, "pinner", 42))
+		self.assertEqual(sText[nStart:nEnd], "📌 Закреплённое сообщение")
+		# Клик по ссылке прокручивает историю к закреплённому сообщению.
+		self.assertTrue(self.terminal.click_history(nStart + 3))
+		nTargetStart = next(item[0] for item in self.terminal.senderRanges if item[2] == 1 and item[3] == "42")
+		nTargetLine = self.terminal.history.document.translate_index_to_position(nTargetStart)[0]
+		self.assertEqual(self.terminal.history.window.vertical_scroll, nTargetLine)
+		self.assertIn("Закреплённое сообщение от Пётр", self.terminal.sStatus)
+
+	async def test_pinned_click_without_loaded_message_hints_to_load_more(self):
+		await self.terminal.open_chat(1)
+		await self.terminal.receive(CMessage("pinner", 1, "Иван", "", 1000, pins=[999]))
+		nStart, nEnd, *_ = self.terminal.pinnedRanges[0]
+		self.assertTrue(self.terminal.click_history(nStart + 1))
+		self.assertEqual(self.terminal.sStatus,
+			"Закреплённое сообщение не загружено. F4: загрузить больше сообщений.")
+
+	def test_backend_contract_optional_features_raise_not_implemented(self):
+		demo = CDemoBackend()
+		self.assertIsInstance(demo, CBackendBase)
+		with self.assertRaisesRegex(NotImplementedError, "личного аккаунта"):
+			asyncio.get_event_loop().run_until_complete(demo.video_url(CImage("https://x/y")))
+		with self.assertRaisesRegex(NotImplementedError, "аккаунта и бота"):
+			asyncio.get_event_loop().run_until_complete(demo.file_url(CFileAttachment("a.txt")))
+
+	async def test_file_size_label_formats_human_readable_sizes(self):
+		self.assertEqual(file_size_label(0), "0 Б")
+		self.assertEqual(file_size_label(512), "512 Б")
+		self.assertEqual(file_size_label(2048), "2 КБ")
+		self.assertEqual(file_size_label(2 * 1024 * 1024), "2 МБ")
+		self.assertIn("📎", format_message(CMessage("1", 1, "Иван", "", files=[CFileAttachment("a.bin", size=1024 * 1024 * 1024)])))
+		self.assertIn("[Картинка 1 · F2]", format_message(CMessage("2", 1, "Иван", "", images=[CImage("https://cdn.example/x.png")])))
 
 	async def test_message_thumbnails_share_two_clickable_rows(self):
 		self.terminal.thumbnails = CThumbnailRenderer(self.terminal.app, AsyncMock())
@@ -148,7 +248,7 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		await self.terminal.receive(CMessage("photos", 1, "Иван", "Подпись", 0, images))
 		self.assertNotIn("[Картинка", self.terminal.history.text)
 		self.assertIn("--:-- Иван: Подпись\n", self.terminal.history.text)
-		self.assertNotIn("[❤ 👍 👎 😂]", self.terminal.history.text)
+		self.assertNotIn("[↩ ❤ 👍 👎 🤣]", self.terminal.history.text)
 		positions = [self.terminal.history.document.translate_index_to_position(nStart) for nStart, _ in self.terminal.thumbnailRows]
 		self.assertEqual([nColumn for _, nColumn in positions], [6, 15, 17])
 		self.assertEqual(len(set(nRow for nRow, _ in positions)), 1)
@@ -194,7 +294,7 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.assertTrue(image.path.is_file())
 		self.backend.send.side_effect = None
 		await self.terminal.send_message()
-		self.backend.send.assert_awaited_with(1, "Подпись", attachments=(image,))
+		self.backend.send.assert_awaited_with(1, "Подпись", attachments=(image,), replyTo=None)
 		self.assertFalse(self.terminal.attachmentDrafts[1])
 		self.assertEqual(self.terminal.composer.text, "")
 
@@ -237,7 +337,7 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		await self.terminal.open_chat(1)
 		self.terminal.show_image_picker()
 		self.assertFalse(self.terminal.bImagePickerOpen)
-		self.assertIn("картинок нет", self.terminal.sStatus)
+		self.assertIn("нет вложений", self.terminal.sStatus)
 
 	async def test_click_targets_only_real_image_markers(self):
 		await self.terminal.open_chat(1)
@@ -359,8 +459,9 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		await self.terminal.open_chat(1)
 		self.terminal.composer.text = "Для первого"
 		started, finish = asyncio.Event(), asyncio.Event()
-		async def delayed(chatId, sText):
+		async def delayed(chatId, sText, replyTo=None):
 			self.assertEqual(chatId, 1)
+			self.assertIsNone(replyTo)
 			started.set()
 			await finish.wait()
 		self.backend.send = delayed
@@ -576,7 +677,7 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 				nHeight = terminal.history.window.render_info.window_height
 				terminal.composer.text = "Черновик"
 				self.assertIn(" MAX Term", screen_text().splitlines()[0])
-				self.assertIn("F2: картинки", screen_text())
+				self.assertIn("F2: вложения", screen_text())
 				terminal.search.text = "Избранное"
 				historyFrame = terminal.rightPane.children[0]
 				for nMode, bVisible in ((1, False), (2, False), (0, True)) * 2:
@@ -593,7 +694,7 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 					self.assertGreater(searchY, chatY)
 					self.assertEqual(terminal.search.text, "Избранное")
 					self.assertEqual(" MAX Term" in screen_text().splitlines()[0], bVisible)
-					self.assertEqual("F2: картинки" in screen_text(), bVisible)
+					self.assertEqual("F2: вложения" in screen_text(), bVisible)
 					self.assertEqual("Готово · Enter" in screen_text(), bVisible)
 					self.assertEqual(terminal.composer.text, "Черновик")
 					self.assertTrue(terminal.app.layout.has_focus(terminal.composer))

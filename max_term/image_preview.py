@@ -2,6 +2,7 @@ import os
 import logging
 import re
 import select
+import shutil
 import subprocess
 import sys
 
@@ -17,6 +18,32 @@ class CPreviewInputParser(Vt100Parser):
 		if prefix in ("\x1b[I", "\x1b[O"):
 			return Keys.Ignore
 		return super()._get_match(prefix)
+
+
+def terminal_size():
+	"""Размер окна попапа в клетках; 80×24, если терминал не отвечает."""
+	try:
+		size = os.get_terminal_size()
+	except OSError:
+		size = shutil.get_terminal_size((80, 24))
+	if size.columns < 10 or size.lines < 4:
+		return shutil.get_terminal_size((80, 24))
+	return size.columns, size.lines
+
+
+def image_place(nColumns, nRows):
+	"""Прямоугольник попапа: не больше половины экрана, по центру.
+
+	Высота и ширина не превышают половины соответствующих размеров окна;
+	kitten icat масштабирует большую картинку пропорционально под этот
+	прямоугольник, маленькие — оставляет в натуральном размере (scale-up
+	не включён). Возвращает строку WxH@leftxTop для --place.
+	"""
+	nHalfW = max(1, nColumns // 2)
+	nHalfH = max(1, nRows // 2)
+	nLeft = max(0, (nColumns - nHalfW) // 2)
+	nTop = max(0, (nRows - nHalfH) // 2)
+	return f"{nHalfW}x{nHalfH}@{nLeft}x{nTop}"
 
 
 def scroll_image(sAmount):
@@ -59,7 +86,12 @@ def wait_for_close(input, output, onScroll=None):
 
 
 def show_image():
-	result = subprocess.run(["kitten", "icat", "--stdin=no", sys.argv[1]], stderr=subprocess.PIPE)
+	# Попап не должен превышать половину экрана: картинка масштабируется
+	# пропорционально под прямоугольник --place (по умолчанию icat тянет
+	# её на всю ширину окна).
+	result = subprocess.run(
+		["kitten", "icat", "--stdin=no", "--place", image_place(*terminal_size()), sys.argv[1]],
+		stderr=subprocess.PIPE)
 	if result.returncode:
 		logging.getLogger(__name__).error("kitten icat: код=%s stderr=%s", result.returncode, result.stderr.decode("utf-8", errors="replace"))
 		return result.returncode

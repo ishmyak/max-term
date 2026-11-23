@@ -77,6 +77,19 @@ class CThumbnailTests(unittest.IsolatedAsyncioTestCase):
 		self.assertFalse(self.renderer.pending)
 		self.assertEqual(self.commands(), "")
 
+	async def test_failed_load_is_logged_and_marked_without_crashing_render(self):
+		self.load = AsyncMock(side_effect=RuntimeError("HTTP 502"))
+		self.renderer = CThumbnailRenderer(self.app, self.load)
+		self.renderer.render(self.window, self.document, self.rows)
+		await asyncio.sleep(0)
+		self.assertIn(self.image.url, self.renderer.failed)
+		self.assertNotIn(self.image.url, self.renderer.images)
+		self.assertNotIn(self.image.url, self.renderer.pending)
+		# Повторный рендер больше не пытается грузить сломанное превью.
+		self.renderer.render(self.window, self.document, self.rows)
+		self.load.assert_awaited_once_with(self.image)
+		self.assertEqual(self.commands(), "")
+
 	async def test_scrolling_offscreen_clears_old_placement(self):
 		await self.renderer.prepare(self.image)
 		self.renderer.render(self.window, self.document, self.rows)

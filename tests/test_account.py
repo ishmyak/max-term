@@ -9,7 +9,7 @@ from pymax import WebClient
 from pymax.protocol import InboundFrame, Opcode
 
 from max_term.account import CAccountBackend
-from max_term.model import CMessage
+from max_term.model import CFileAttachment, CImage, CMessage
 
 
 class CAccountTests(unittest.IsolatedAsyncioTestCase):
@@ -36,6 +36,177 @@ class CAccountTests(unittest.IsolatedAsyncioTestCase):
 		self.assertEqual(converted.chatId, -100)
 		self.assertEqual(converted.text, "Фото [PHOTO]")
 		self.assertEqual(converted.id, "7")
+
+	async def test_call_attachment_renders_phone_emoji(self):
+		from pymax.types.domain.attachments.call import CallAttachment
+		call = CallAttachment.model_validate({"_type": "CALL"})
+		self.assertEqual(call.type, "CALL")
+		with_text = self.backend.convert(SimpleNamespace(id=7, chat_id=-100, sender=42, text="Позвонил", time=1000, attaches=[call]))
+		self.assertEqual(with_text.text, "Позвонил 📞")
+		self.assertNotIn("[CALL]", with_text.text)
+		standalone = self.backend.convert(SimpleNamespace(id=8, chat_id=-100, sender=42, text="", time=1000, attaches=[call]))
+		self.assertEqual(standalone.text, "📞")
+		self.assertEqual(with_text.images, [])
+
+	async def test_video_attachment_renders_like_photo_with_playback_metadata(self):
+		from pymax.types.domain.attachments.video import VideoAttachment
+		video = VideoAttachment.model_validate({"_type": "VIDEO", "height": 720, "width": 1280, "videoId": 42,
+			"thumbnail": "https://cdn.example/thumb.jpg", "token": "secret", "videoType": 1})
+		message = SimpleNamespace(id=7, chat_id=-100, sender=42, text="Смотри", time=1000, attaches=[video])
+		converted = self.backend.convert(message)
+		self.assertEqual(converted.text, "Смотри")
+		self.assertNotIn("[VIDEO]", converted.text)
+		self.assertEqual(len(converted.images), 1)
+		image = converted.images[0]
+		self.assertEqual((image.url, image.label, image.kind, image.videoId, image.chatId, image.messageId),
+			("https://cdn.example/thumb.jpg", "Видео", "video", 42, -100, "7"))
+
+	async def test_video_without_thumbnail_keeps_marker(self):
+		from pymax.types.domain.attachments.video import VideoAttachment
+		video = VideoAttachment.model_validate({"_type": "VIDEO", "height": 720, "width": 1280, "videoId": 42,
+			"thumbnail": "https://cdn.example/thumb.jpg", "token": "secret", "videoType": 1})
+		video.thumbnail = None
+		message = SimpleNamespace(id=7, chat_id=-100, sender=42, text="", time=1000, attaches=[video])
+		converted = self.backend.convert(message)
+		self.assertEqual(converted.text, "[VIDEO]")
+		self.assertEqual(converted.images, [])
+
+	async def test_video_url_requests_playable_link_from_server(self):
+		self.backend.client = MagicMock()
+		self.backend.client.is_connected = True
+		self.backend.client.get_video_by_id = AsyncMock(return_value=SimpleNamespace(url="https://cdn.example/video.mp4"))
+		image = CImage("https://cdn.example/thumb.jpg", "Видео", kind="video", videoId=42, chatId=-100, messageId="7")
+		self.assertEqual(await self.backend.video_url(image), "https://cdn.example/video.mp4")
+		self.backend.client.get_video_by_id.assert_awaited_once_with(chat_id=-100, message_id=7, video_id=42)
+
+	async def test_video_url_rejects_non_video_and_missing_server_url(self):
+		self.backend.client = MagicMock()
+		self.backend.client.is_connected = True
+		with self.assertRaises(ValueError):
+			await self.backend.video_url(CImage("https://cdn.example/photo.png"))
+		self.backend.client.get_video_by_id = AsyncMock(return_value=None)
+		image = CImage("https://cdn.example/thumb.jpg", "Видео", kind="video", videoId=42, chatId=-100, messageId="7")
+		with self.assertRaisesRegex(RuntimeError, "MAX не вернул ссылку на видео"):
+			await self.backend.video_url(image)
+
+	async def test_video_url_external_link_without_direct_url_is_explained(self):
+		self.backend.client = MagicMock()
+		self.backend.client.is_connected = True
+		self.backend.client.get_video_by_id = AsyncMock(return_value=SimpleNamespace(url=None, external="https://player.example/v/123"))
+		image = CImage("https://cdn.example/thumb.jpg", "Видео", kind="video", videoId=42, chatId=-100, messageId="7")
+		with self.assertRaisesRegex(RuntimeError, "внешняя ссылка на видео"):
+			await self.backend.video_url(image)
+
+	async def test_file_attachment_converts_to_downloadable_entry(self):
+		from pymax.types.domain.attachments.file import FileAttachment
+		file = FileAttachment.model_validate({"_type": "FILE", "fileId": 99, "name": "отчёт.pdf", "size": 2048, "token": "secret"})
+		message = SimpleNamespace(id=7, chat_id=-100, sender=42, text="Документы", time=1000, attaches=[file])
+		converted = self.backend.convert(message)
+		self.assertEqual(converted.text, "Документы")
+		self.assertNotIn("[FILE]", converted.text)
+		self.assertEqual(converted.images, [])
+		self.assertEqual(len(converted.files), 1)
+		item = converted.files[0]
+		self.assertEqual((item.name, item.size, item.fileId, item.chatId, item.messageId, item.kind),
+			("отчёт.pdf", 2048, 99, -100, "7", "file"))
+		standalone = self.backend.convert(SimpleNamespace(id=8, chat_id=-100, sender=42, text="", time=1000, attaches=[file]))
+		self.assertEqual(standalone.text, "")
+
+	async def test_file_url_requests_download_link_from_server(self):
+		self.backend.client = MagicMock()
+		self.backend.client.is_connected = True
+		self.backend.client.get_file_by_id = AsyncMock(return_value=SimpleNamespace(url="https://cdn.example/report.pdf"))
+		file = CFileAttachment("отчёт.pdf", size=2048, fileId=99, chatId=-100, messageId="7")
+		self.assertEqual(await self.backend.file_url(file), "https://cdn.example/report.pdf")
+		self.backend.client.get_file_by_id.assert_awaited_once_with(chat_id=-100, message_id=7, file_id=99)
+
+	async def test_file_url_rejects_non_file_and_missing_server_url(self):
+		self.backend.client = MagicMock()
+		self.backend.client.is_connected = True
+		with self.assertRaises(ValueError):
+			await self.backend.file_url(CFileAttachment("a.txt", size=1))
+		self.backend.client.get_file_by_id = AsyncMock(return_value=None)
+		file = CFileAttachment("a.txt", size=1, fileId=99, chatId=-100, messageId="7")
+		with self.assertRaisesRegex(RuntimeError, "MAX не вернул ссылку на файл"):
+			await self.backend.file_url(file)
+
+	async def test_forwarded_video_attachment_renders_thumbnail(self):
+		from pymax.types.domain.attachments.video import VideoAttachment
+		video = VideoAttachment.model_validate({"_type": "VIDEO", "height": 720, "width": 1280, "videoId": 103,
+			"thumbnail": "https://cdn.example/thumb.jpg", "token": "secret", "videoType": 1})
+		link = SimpleNamespace(type="FORWARD", message=SimpleNamespace(id=101, chat_id=None, attaches=[video]))
+		message = SimpleNamespace(id=102, chat_id=-100, sender=42, text="", time=1000, attaches=[], link=link)
+		converted = self.backend.convert(message)
+		self.assertEqual(converted.text, "")
+		self.assertIsNone(converted.reply)
+		self.assertEqual(len(converted.images), 1)
+		image = converted.images[0]
+		self.assertEqual((image.kind, image.videoId, image.chatId, image.messageId),
+			("video", 103, -100, "102"))
+
+	async def test_forwarded_photo_and_file_attachments_merge_into_message(self):
+		from pymax.types.domain.attachments.photo import PhotoAttachment
+		from pymax.types.domain.attachments.file import FileAttachment
+		photo = PhotoAttachment.model_validate({"_type": "PHOTO", "baseUrl": "https://cdn.example/forward.png", "height": 100, "width": 200, "photoId": 7, "photoToken": "t"})
+		file = FileAttachment.model_validate({"_type": "FILE", "fileId": 5, "name": "архив.zip", "size": 1024, "token": "t"})
+		link = SimpleNamespace(type="FORWARD", message=SimpleNamespace(id=99, chat_id=None, attaches=[photo, file]))
+		message = SimpleNamespace(id=7, chat_id=-100, sender=42, text="", time=1000, attaches=[], link=link)
+		converted = self.backend.convert(message)
+		self.assertEqual(len(converted.images), 1)
+		self.assertEqual(converted.images[0].url, "https://cdn.example/forward.png")
+		self.assertEqual(len(converted.files), 1)
+		self.assertEqual(converted.files[0].name, "архив.zip")
+		self.assertEqual(converted.files[0].messageId, "7")
+
+	async def test_forward_without_source_message_keeps_empty_body(self):
+		link = SimpleNamespace(type="FORWARD", message=None)
+		message = SimpleNamespace(id=7, chat_id=-100, sender=42, text="", time=1000, attaches=[], link=link)
+		converted = self.backend.convert(message)
+		self.assertEqual(converted.text, "")
+		self.assertEqual(converted.images, [])
+		self.assertEqual(converted.files, [])
+
+	async def test_control_pin_attachment_becomes_pinned_reference(self):
+		message = SimpleNamespace(id=7, chat_id=-100, sender=42, text="", time=1000, attaches=[
+			SimpleNamespace(type="CONTROL", event="pin", pinnedMessage={"id": 777, "text": "закреплено"}),
+		])
+		converted = self.backend.convert(message)
+		self.assertEqual(converted.pins, [777])
+		self.assertNotIn("[CONTROL]", converted.text)
+
+	async def test_control_pin_without_id_stays_technical_marker(self):
+		message = SimpleNamespace(id=7, chat_id=-100, sender=42, text="", time=1000, attaches=[
+			SimpleNamespace(type="CONTROL", event="pin", pinnedMessage={"text": "без id"}),
+		])
+		converted = self.backend.convert(message)
+		self.assertEqual(converted.pins, [])
+		self.assertIn("[CONTROL]", converted.text)
+
+	async def test_control_non_pin_events_stay_technical_marker(self):
+		for sEvent in ("system", "new", "joinByLink"):
+			message = SimpleNamespace(id=7, chat_id=-100, sender=42, text="", time=1000,
+				attaches=[SimpleNamespace(type="CONTROL", event=sEvent)])
+			converted = self.backend.convert(message)
+			self.assertEqual(converted.pins, [])
+			self.assertIn("[CONTROL]", converted.text)
+
+	async def test_forward_control_pin_is_collected_from_source_message(self):
+		source = SimpleNamespace(id=5, chat_id=-100, sender=42, text="", time=1000,
+			attaches=[SimpleNamespace(type="CONTROL", event="pin", pinnedMessage={"id": 888})])
+		message = SimpleNamespace(id=7, chat_id=-100, sender=42, text="переслано", time=1000,
+			attaches=[], link=SimpleNamespace(type="FORWARD", message=source))
+		converted = self.backend.convert(message)
+		self.assertEqual(converted.pins, [888])
+
+	async def test_broken_attachment_does_not_lose_message_and_is_logged(self):
+		message = SimpleNamespace(id=7, chat_id=-100, sender=42, text="Осталось", time=1000)
+		with patch.object(self.backend, "collect_attachments", side_effect=RuntimeError("битое вложение")), \
+				self.assertLogs("max_term.account", level="ERROR") as logs:
+			converted = self.backend.convert(message)
+		self.assertEqual(converted.text, "Осталось")
+		self.assertEqual(converted.images, [])
+		self.assertEqual(converted.files, [])
+		self.assertTrue(any("Не удалось разобрать вложения" in sMessage for sMessage in logs.output))
 
 	async def test_photo_attachments_preserve_urls_for_viewer(self):
 		from pymax.types.domain.attachments.photo import PhotoAttachment

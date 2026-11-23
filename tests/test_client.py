@@ -28,6 +28,41 @@ class CBotTests(unittest.IsolatedAsyncioTestCase):
 		converted = backend.convert(message)
 		self.assertEqual(converted.images[0].url, "https://cdn.example/image.png")
 
+	async def test_call_attachment_renders_phone_emoji(self):
+		backend = CBotBackend("test")
+		message = self.make_message()
+		message["body"]["text"] = ""
+		message["body"]["attachments"] = [{"type": "call"}]
+		converted = backend.convert(message)
+		self.assertEqual(converted.text, "📞")
+		self.assertNotIn("[call]", converted.text)
+		message["body"]["text"] = "Был звонок"
+		self.assertEqual(backend.convert(message).text, "Был звонок 📞")
+
+	async def test_file_attachment_keeps_name_and_url_for_download(self):
+		backend = CBotBackend("test")
+		message = self.make_message()
+		message["body"]["text"] = ""
+		message["body"]["attachments"] = [{"type": "file", "payload": {"url": "https://cdn.example/report.pdf", "name": "отчёт.pdf", "size": 4096}}]
+		converted = backend.convert(message)
+		self.assertNotIn("[file]", converted.text)
+		self.assertEqual(converted.images, [])
+		self.assertEqual(len(converted.files), 1)
+		self.assertEqual((converted.files[0].name, converted.files[0].size, converted.files[0].url),
+			("отчёт.pdf", 4096, "https://cdn.example/report.pdf"))
+		self.assertEqual(await backend.file_url(converted.files[0]), "https://cdn.example/report.pdf")
+
+	async def test_file_attachment_without_url_keeps_marker_and_rejects_download(self):
+		backend = CBotBackend("test")
+		message = self.make_message()
+		message["body"]["text"] = ""
+		message["body"]["attachments"] = [{"type": "file", "payload": {"name": "lost.pdf"}}]
+		converted = backend.convert(message)
+		self.assertEqual(converted.text, "[file]")
+		self.assertEqual(converted.files, [])
+		with self.assertRaisesRegex(RuntimeError, "не вернул ссылку на файл"):
+			await backend.file_url(type("F", (), {"kind": "file", "url": ""})())
+
 	async def test_send_contract(self):
 		backend = CBotBackend("test")
 		backend.callback = AsyncMock()

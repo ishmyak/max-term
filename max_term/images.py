@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 import shutil
 import ssl
+import struct
 import sys
 import tempfile
 from urllib.parse import urlsplit
@@ -17,6 +18,11 @@ from .logging_setup import get_log_path
 
 MAX_DOWNLOAD = 32 * 1024 * 1024
 MAX_PREVIEW = 10 * 1024 * 1024
+MAX_VIDEO = 2 * 1024 * 1024 * 1024
+MAX_FILE = 4 * 1024 * 1024 * 1024
+# CDN MAX выдаёт видеоссылку с подписью под srcAg=CHROME и отвечает 400
+# на не-браузерный User-Agent (aiohttp/по умолчанию "Python/3.11 aiohttp/…").
+CHROME_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 REMOTE_CONTROL_HINT = "kitty: в kitty.conf включите allow_remote_control socket-only и listen_on unix:/tmp/kitty-{kitty_pid}. Затем перезапустите kitty."
 
 
@@ -49,7 +55,10 @@ class CImageViewer:
 		self.files = {}
 		self.thumbnails = {}
 		self.thumbnailColors = None
+		self._videoKittyVo = None
+		self.downloads = Path.home() / "Downloads"
 		self.lock = asyncio.Lock()
+		self._downloadLock = asyncio.Lock()
 
 	async def run_process(self, *args):
 		process = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
@@ -62,28 +71,49 @@ class CImageViewer:
 			raise
 		return process.returncode, stdout, stderr
 
-	async def download(self, sUrl, pDestination):
+	async def _download(self, sUrl, pDestination, sItem, nMaxBytes, sLimitText, nTimeout, bChromeAgent=False, bPrivate=True):
+		"""Единый скачиватель вложений (картинка/видео/файл).
+
+		Все варианты используют одинаковую защиту: только HTTPS, контроль
+		редиректов, лимит размера, очистка частичного файла и одинаковые
+		сообщения об ошибках. Браузерный User-Agent передаётся для ссылок
+		CDN, требующих подписи srcAg=CHROME.
+		"""
 		if urlsplit(sUrl).scheme != "https" or not urlsplit(sUrl).hostname:
-			raise ValueError("Для изображения требуется HTTPS-ссылка MAX.")
+			raise ValueError(f"Для {sItem} требуется HTTPS-ссылка MAX.")
+		kwargs = {"proxy": self.sProxy, "ssl": self.context}
+		if bChromeAgent:
+			kwargs["headers"] = {"User-Agent": CHROME_USER_AGENT}
 		try:
-			async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45), trust_env=True) as session:
-				async with session.get(sUrl, proxy=self.sProxy, ssl=self.context) as response:
+			async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=nTimeout), trust_env=True) as session:
+				async with session.get(sUrl, **kwargs) as response:
 					if response.url.scheme != "https":
-						raise ValueError("Загрузка картинки перенаправлена на незащищённый адрес.")
+						raise ValueError(f"Скачивание {sItem} перенаправлено на незащищённый адрес.")
 					if response.status != 200:
-						raise RuntimeError(f"Не удалось скачать картинку: HTTP {response.status}. Обновите историю чата.")
-					if response.content_length is not None and response.content_length > MAX_DOWNLOAD:
-						raise ValueError("Картинка больше 32 МиБ; просмотр не загружает такие файлы.")
+						raise RuntimeError(f"Не удалось скачать {sItem}: HTTP {response.status}. Обновите историю чата.")
+					if response.content_length is not None and response.content_length > nMaxBytes:
+						raise ValueError(sLimitText)
 					nSize = 0
 					with pDestination.open("wb") as stream:
-						pDestination.chmod(0o600)
-						async for chunk in response.content.iter_chunked(64 * 1024):
+						if bPrivate:
+							# Кэш картинок/видео — личные данные: закрываем права.
+							# Скачанные файлы (Downloads) получают обычные права umask.
+							pDestination.chmod(0o600)
+						async for chunk in response.content.iter_chunked(256 * 1024):
 							nSize += len(chunk)
-							if nSize > MAX_DOWNLOAD:
-								raise ValueError("Картинка больше 32 МиБ; загрузка остановлена.")
+							if nSize > nMaxBytes:
+								raise ValueError(sLimitText)
 							stream.write(chunk)
 		except (aiohttp.ClientError, asyncio.TimeoutError) as error:
-			raise RuntimeError("Не удалось скачать картинку. Проверьте сеть и обновите историю чата.") from error
+			pDestination.unlink(missing_ok=True)
+			raise RuntimeError(f"Не удалось скачать {sItem}. Проверьте сеть и обновите историю чата.") from error
+		except Exception:
+			pDestination.unlink(missing_ok=True)
+			raise
+
+	async def download(self, sUrl, pDestination):
+		await self._download(sUrl, pDestination, "картинку", MAX_DOWNLOAD,
+			"Картинка больше 32 МиБ; просмотр не загружает такие файлы.", 45)
 
 	async def prepare(self, image):
 		if image.localPath:
@@ -149,10 +179,29 @@ class CImageViewer:
 			pThumbnail = Path(self.directory.name) / (hashlib.sha256(image.url.encode()).hexdigest() + "-thumb.png")
 			try:
 				nCode, _, _ = await self.run_process("convert", "-limit", "memory", "128MiB", "-limit", "map", "256MiB",
-					str(pSource) + "[0]", "-auto-orient", "-thumbnail", "160x80>", "-colorspace", "Gray", "-colorspace", "sRGB",
+					str(pSource) + "[0]", "-auto-orient", "-thumbnail", "160x160!", "-colorspace", "Gray", "-colorspace", "sRGB",
 					"+level-colors", sDark + "," + sLight, "-strip", "PNG:" + str(pThumbnail))
 				if nCode or not pThumbnail.is_file() or not 0 < pThumbnail.stat().st_size <= 128 * 1024:
 					raise RuntimeError("Не удалось подготовить миниатюру.")
+				if image.kind == "video":
+					# Значок видео по центру превью: тёмный скруглённый бейдж
+					# с белым треугольником "воспроизведение". ImageMagick не
+					# рисует -draw с отрицательными координатами, поэтому центр
+					# и размер бейджа считаем от фактического размера миниатюры.
+					with pThumbnail.open("rb") as stream:
+						nWidth, nHeight = struct.unpack(">II", stream.read(24)[16:24])
+					dScale = min(1.0, nWidth / 52, nHeight / 28)
+					nBw, nBh = max(1, round(52 * dScale)), max(1, round(28 * dScale))
+					nX1, nY1 = nWidth // 2 - nBw // 2, nHeight // 2 - nBh // 2
+					nX2, nY2 = nX1 + nBw, nY1 + nBh
+					nLeft, nRight = nWidth // 2 - max(1, round(11 * dScale)), nWidth // 2 + max(1, round(13 * dScale))
+					nTop, nBottom = nHeight // 2 - max(1, round(11 * dScale)), nHeight // 2 + max(1, round(11 * dScale))
+					nCode, _, _ = await self.run_process("convert", str(pThumbnail),
+						"-fill", "rgba(0,0,0,0.55)", "-draw", f"roundrectangle {nX1},{nY1} {nX2},{nY2} {max(1, round(9 * dScale))},{max(1, round(9 * dScale))}",
+						"-fill", "white", "-draw", f"polygon {nLeft},{nTop} {nLeft},{nBottom} {nRight},{nHeight // 2}",
+						"-strip", "PNG:" + str(pThumbnail))
+					if nCode or not pThumbnail.is_file() or not 0 < pThumbnail.stat().st_size <= 128 * 1024:
+						raise RuntimeError("Не удалось нанести значок видео на миниатюру.")
 				data = pThumbnail.read_bytes()
 				if image_format(data) != "png":
 					raise RuntimeError("Не удалось подготовить PNG-миниатюру.")
@@ -160,6 +209,96 @@ class CImageViewer:
 				return data
 			finally:
 				pThumbnail.unlink(missing_ok=True)
+
+	async def download_video(self, sUrl, pDestination):
+		await self._download(sUrl, pDestination, "видео", MAX_VIDEO,
+			"Видео больше 2 ГиБ; просмотр не загружает такие файлы.", 600, bChromeAgent=True)
+
+	async def download_file(self, sUrl, sName):
+		"""Скачать файл в папку загрузок; возвращает путь к сохранённому файлу."""
+		sName = re.sub(r"[\x00-\x1f/]+", "_", Path(sName or "файл").name) or "файл"
+		pDirectory = self.downloads
+		try:
+			pDirectory.mkdir(parents=True, exist_ok=True)
+		except OSError:
+			pDirectory = Path.home()
+		# Имя резервируется под блокировкой: параллельные скачивания файлов
+		# с одинаковым именем не должны писать в один и тот же путь.
+		async with self._downloadLock:
+			pDestination = pDirectory / sName
+			nCopy = 1
+			while pDestination.exists():
+				pSource = Path(sName)
+				pDestination = pDirectory / f"{pSource.stem} ({nCopy}){pSource.suffix}"
+				nCopy += 1
+			pDestination.touch()
+		try:
+			await self._download(sUrl, pDestination, "файл", MAX_FILE,
+				"Файл больше 4 ГиБ; скачивание остановлено.", 600, bChromeAgent=True, bPrivate=False)
+		except Exception:
+			pDestination.unlink(missing_ok=True)
+			raise
+		return pDestination
+
+	async def _mpv_supports_kitty(self):
+		"""Поддерживает ли установленный mpv вывод --vo=kitty (кэшируется)."""
+		if self._videoKittyVo is None:
+			if not shutil.which("mpv"):
+				self._videoKittyVo = False
+			else:
+				nCode, stdout, _ = await self.run_process("mpv", "--vo=help")
+				self._videoKittyVo = not nCode and b"kitty" in stdout
+		return self._videoKittyVo
+
+	async def play_video(self, pVideo):
+		pVideo = Path(pVideo).resolve(strict=True)
+		if not pVideo.is_file():
+			raise ValueError("Файл видео не найден.")
+		# Видео прямо в kitty: mpv --vo=kitty в оверлейном окне (как картинки).
+		# Оверлей даёт mpv собственный терминал: клавиши (q, стрелки) работают,
+		# а сам чат не перекрывается.
+		if (shutil.which("kitten") and os.environ.get("KITTY_WINDOW_ID", "").isdigit()
+				and os.environ.get("KITTY_LISTEN_ON") and await self._mpv_supports_kitty()):
+			# --video-scale=0.5: mpv вписывает видео в окно терминала, а
+			# масштаб ограничивает попап половиной экрана (пропорционально).
+			args = ["kitten", "@", "launch", "--type=overlay", "--cwd=current", "--",
+				"mpv", "--vo=kitty", "--video-scale=0.5", "--really-quiet", str(pVideo)]
+			try:
+				nCode, _, stderr = await self.run_process(*args)
+			except asyncio.TimeoutError as error:
+				raise RuntimeError("kitty не ответил. " + REMOTE_CONTROL_HINT) from error
+			if nCode:
+				sError = stderr.decode("utf-8", errors="replace").lower()
+				if any(sTerm in sError for sTerm in ("remote control", "socket", "connect", "tty")):
+					raise RuntimeError(REMOTE_CONTROL_HINT)
+				raise RuntimeError(f"kitty не смог открыть видео поверх чата (код {nCode}).")
+			return "в kitty-оверлее (mpv)"
+		if shutil.which("mpv"):
+			args = ["mpv", "--force-window=yes", "--really-quiet", "--no-terminal", str(pVideo)]
+			sWhere = "во внешнем окне (mpv)"
+		elif shutil.which("xdg-open"):
+			args = ["xdg-open", str(pVideo)]
+			sWhere = "системным обработчиком (xdg-open)"
+		else:
+			raise RuntimeError("Не найден видеоплеер: установите mpv (для вывода видео в kitty) или xdg-open.")
+		process = await asyncio.create_subprocess_exec(*args,
+			stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, start_new_session=True)
+		try:
+			await asyncio.wait_for(process.wait(), 2)
+		except asyncio.TimeoutError:
+			return sWhere  # Плеер работает: процесс жив.
+		sError = ""
+		try:
+			if process.stderr:
+				sError = (await asyncio.wait_for(process.stderr.read(), 2)).decode("utf-8", errors="replace")[-300:].strip()
+		except Exception:
+			pass
+		raise RuntimeError(f"Видеоплеер завершился сразу после запуска (код {process.returncode}).{(' ' + sError) if sError else ''}")
+
+	async def open_video(self, sUrl, image):
+		pVideo = Path(self.directory.name) / (hashlib.sha256(sUrl.encode()).hexdigest() + ".mp4")
+		await self.download_video(sUrl, pVideo)
+		return await self.play_video(pVideo)
 
 	async def launch(self, pImage):
 		pImage = Path(pImage).resolve(strict=True)

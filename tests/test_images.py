@@ -75,7 +75,7 @@ class CImageTests(unittest.IsolatedAsyncioTestCase):
 		self.viewer.prepare = AsyncMock(return_value=pSource)
 		data = await self.viewer.thumbnail(self.image)
 		self.assertEqual(image_format(data), "png")
-		self.assertEqual(struct.unpack(">II", data[16:24]), (160, 80))
+		self.assertEqual(struct.unpack(">II", data[16:24]), (160, 160))
 		self.viewer.run_process = AsyncMock(side_effect=AssertionError("Cached thumbnail must not be converted again"))
 		self.assertEqual(await self.viewer.thumbnail(self.image), data)
 		self.assertFalse(list(Path(self.viewer.directory.name).glob("*-thumb.png")))
@@ -93,8 +93,33 @@ class CImageTests(unittest.IsolatedAsyncioTestCase):
 		pResult.write_bytes(data)
 		nCode, pixels, _ = await self.viewer.run_process("convert", str(pResult), "-depth", "8", "RGB:-")
 		self.assertEqual(nCode, 0)
-		self.assertEqual(pixels, bytes.fromhex("4c4f69eff1f5"))
+		# Квадратная миниатюра: левая половина — тёмная, правая — светлая.
+		self.assertEqual(len(pixels), 160 * 160 * 3)
+		self.assertEqual(pixels[:3], bytes.fromhex("4c4f69"))
+		self.assertEqual(pixels[-3:], bytes.fromhex("eff1f5"))
 		self.assertEqual(pSource.read_bytes(), original)
+
+	@unittest.skipUnless(shutil.which("convert"), "ImageMagick not installed")
+	async def test_video_thumbnail_centers_play_badge(self):
+		pSource = Path(self.viewer.directory.name) / "source.png"
+		nCode, _, _ = await self.viewer.run_process("convert", "-size", "640x320", "xc:skyblue", str(pSource))
+		self.assertEqual(nCode, 0)
+		self.viewer.prepare = AsyncMock(return_value=pSource)
+		self.viewer.thumbnailColors = ("#000000", "#cccccc")
+		pPhoto = Path(self.viewer.directory.name) / "photo.png"
+		pPhoto.write_bytes(await self.viewer.thumbnail(CImage("https://cdn.example/photo.png")))
+		pVideo = Path(self.viewer.directory.name) / "video.png"
+		pVideo.write_bytes(await self.viewer.thumbnail(CImage("https://cdn.example/video.png", "Видео", kind="video")))
+		self.assertEqual(image_format(pVideo.read_bytes()), "png")
+		self.assertLessEqual(pVideo.stat().st_size, 128 * 1024)
+		async def center(pPath):
+			nCode, data, _ = await self.viewer.run_process("convert", str(pPath), "-crop", "1x1+80+80", "-depth", "8", "RGB:-")
+			self.assertEqual(nCode, 0)
+			return data
+		nPhoto, nVideo = await center(pPhoto), await center(pVideo)
+		# Фото в центре — серый кадр; видео — белый треугольник значка.
+		self.assertLess(max(nPhoto), 200)
+		self.assertGreaterEqual(min(nVideo), 220)
 
 	async def test_thumbnail_colors_are_loaded_once_for_current_kitty_window(self):
 		self.viewer.run_process = AsyncMock(return_value=(0, b"foreground #4c4f69\nbackground #eff1f5\ncolor1 #ff0000\n", b""))
@@ -114,6 +139,143 @@ class CImageTests(unittest.IsolatedAsyncioTestCase):
 		self.assertFalse(self.viewer.thumbnails)
 
 	async def test_remote_control_opens_overlay_without_resizing_chat_and_uses_safe_argument(self):
+		pImage = Path(self.viewer.directory.name) / "image '; touch unwanted.png"
+		pImage.write_bytes(PNG)
+		self.viewer.run_process = AsyncMock(return_value=(0, b"7", b""))
+		with patch("max_term.images.shutil.which", return_value="/usr/bin/kitten"):
+			await self.viewer.launch(pImage)
+		args = self.viewer.run_process.await_args.args
+		self.assertEqual(args[:6], ("kitten", "@", "launch", "--type=overlay", "--cwd=current", sys.executable))
+		self.assertNotIn("--keep-focus", args)
+		self.assertEqual(args[6:], ("-m", "max_term.image_preview", str(pImage.resolve())))
+
+	async def test_video_download_and_player_launch(self):
+		context, session = self.session_mock([b"\x00\x00\x00\x18ftypmp42", b"video-data"], 20)
+		process = SimpleNamespace(returncode=None, stderr=None)
+		process.wait = AsyncMock(side_effect=asyncio.TimeoutError())
+		with patch("max_term.images.aiohttp.ClientSession", return_value=context), \
+				patch.dict("max_term.images.os.environ", {"KITTY_WINDOW_ID": "", "KITTY_LISTEN_ON": ""}), \
+				patch("max_term.images.shutil.which", return_value="/usr/bin/mpv"), \
+				patch("max_term.images.asyncio.create_subprocess_exec", new=AsyncMock(return_value=process)) as spawn:
+			sWhere = await self.viewer.open_video("https://cdn.example/video.mp4", self.image)
+		self.assertEqual(sWhere, "во внешнем окне (mpv)")
+		pFile = list(Path(self.viewer.directory.name).glob("*.mp4"))
+		self.assertEqual(len(pFile), 1)
+		self.assertEqual(pFile[0].read_bytes(), b"\x00\x00\x00\x18ftypmp42video-data")
+		self.assertEqual(pFile[0].stat().st_mode & 0o777, 0o600)
+		self.assertEqual(session.get.call_args.kwargs["proxy"], "http://proxy:3128")
+		self.assertIn("User-Agent", session.get.call_args.kwargs["headers"])
+		self.assertIn("Chrome", session.get.call_args.kwargs["headers"]["User-Agent"])
+		args = spawn.await_args.args
+		self.assertEqual(args, ("mpv", "--force-window=yes", "--really-quiet", "--no-terminal", str(pFile[0].resolve())))
+		self.assertIs(spawn.await_args.kwargs["stderr"], asyncio.subprocess.PIPE)
+
+	async def test_file_download_saves_to_downloads_with_unique_name(self):
+		self.viewer.downloads = Path(self.viewer.directory.name)
+		self.viewer.downloads.joinpath("doc.txt").write_text("занято")
+		context, session = self.session_mock([b"file-data-1", b"file-data-2"], 24)
+		with patch("max_term.images.aiohttp.ClientSession", return_value=context):
+			pSaved = await self.viewer.download_file("https://cdn.example/doc.txt", "doc.txt")
+		self.assertEqual(pSaved.name, "doc (1).txt")
+		self.assertEqual(pSaved.parent, self.viewer.downloads)
+		self.assertEqual(pSaved.read_bytes(), b"file-data-1file-data-2")
+		self.assertTrue(pSaved.is_absolute())
+		# Файлы загрузок не принудительно приватные: обычные права umask.
+		self.assertNotEqual(pSaved.stat().st_mode & 0o777, 0o600)
+		self.assertEqual(session.get.call_args.kwargs["proxy"], "http://proxy:3128")
+		self.assertIn("User-Agent", session.get.call_args.kwargs["headers"])
+		self.assertIn("Chrome", session.get.call_args.kwargs["headers"]["User-Agent"])
+
+	async def test_file_download_rejects_unsafe_urls_and_cleans_partial_files(self):
+		self.viewer.downloads = Path(self.viewer.directory.name)
+		for sUrl in ("http://cdn.example/doc.txt", "file:///etc/passwd"):
+			with self.assertRaises(ValueError):
+				await self.viewer.download_file(sUrl, "doc.txt")
+		self.assertEqual(list(self.viewer.downloads.iterdir()), [])
+		context, session = self.session_mock([b"1234", b"5678"])
+		with patch("max_term.images.aiohttp.ClientSession", return_value=context), patch("max_term.images.MAX_FILE", 4):
+			with self.assertRaises(ValueError):
+				await self.viewer.download_file("https://cdn.example/doc.txt", "doc.txt")
+		self.assertEqual(list(self.viewer.downloads.iterdir()), [])
+
+	async def test_file_download_escapes_path_components_in_name(self):
+		self.viewer.downloads = Path(self.viewer.directory.name)
+		context, session = self.session_mock([b"data"], 4)
+		with patch("max_term.images.aiohttp.ClientSession", return_value=context):
+			pSaved = await self.viewer.download_file("https://cdn.example/file", "../../secret.txt")
+		self.assertEqual(pSaved.parent, self.viewer.downloads)
+		self.assertEqual(pSaved.name, "secret.txt")
+		self.assertEqual(pSaved.read_bytes(), b"data")
+
+	async def test_parallel_downloads_of_same_name_get_unique_files(self):
+		self.viewer.downloads = Path(self.viewer.directory.name)
+		async def fake_download(sUrl, pDestination, *args, **kwargs):
+			await asyncio.sleep(0.02)
+			pDestination.write_bytes(b"payload")
+		self.viewer._download = AsyncMock(side_effect=fake_download)
+		first, second = await asyncio.gather(
+			self.viewer.download_file("https://cdn.example/doc.txt", "doc.txt"),
+			self.viewer.download_file("https://cdn.example/doc.txt", "doc.txt"))
+		self.assertEqual(sorted((first.name, second.name)), ["doc (1).txt", "doc.txt"])
+		self.assertEqual(first.read_bytes(), b"payload")
+		self.assertEqual(second.read_bytes(), b"payload")
+		self.assertEqual(len(list(self.viewer.downloads.iterdir())), 2)
+
+	async def test_video_plays_in_kitty_overlay_when_mpv_supports_kitty(self):
+		pVideo = Path(self.viewer.directory.name) / "video.mp4"
+		pVideo.write_bytes(b"data")
+		self.viewer.run_process = AsyncMock(side_effect=[
+			(0, b"kitty\n", b""),  # mpv --vo=help
+			(0, b"", b"")])  # kitten @ launch
+		with patch.dict("max_term.images.os.environ", {"KITTY_WINDOW_ID": "7", "KITTY_LISTEN_ON": "unix:/tmp/kitty-test"}), \
+				patch("max_term.images.shutil.which", side_effect=lambda tool: "/usr/bin/" + tool if tool in ("mpv", "kitten") else None), \
+				patch("max_term.images.asyncio.create_subprocess_exec", new=AsyncMock()) as spawn:
+			sWhere = await self.viewer.play_video(pVideo)
+		self.assertEqual(sWhere, "в kitty-оверлее (mpv)")
+		self.assertEqual(self.viewer.run_process.await_count, 2)
+		self.assertEqual(self.viewer.run_process.await_args_list[0].args, ("mpv", "--vo=help"))
+		args = self.viewer.run_process.await_args_list[1].args
+		self.assertEqual(args[0], "kitten")
+		self.assertIn("--type=overlay", args)
+		self.assertIn("--", args)
+		self.assertIn("mpv", args)
+		self.assertIn("--vo=kitty", args)
+		self.assertIn("--video-scale=0.5", args)
+		self.assertIn(str(pVideo.resolve()), args)
+		spawn.assert_not_awaited()
+
+	async def test_video_falls_back_to_window_without_kitty_environment(self):
+		pVideo = Path(self.viewer.directory.name) / "video.mp4"
+		pVideo.write_bytes(b"data")
+		self.viewer.run_process = AsyncMock(return_value=(0, b"kitty\n", b""))
+		process = SimpleNamespace(returncode=None, stderr=None)
+		process.wait = AsyncMock(side_effect=asyncio.TimeoutError())
+		with patch.dict("max_term.images.os.environ", {"KITTY_WINDOW_ID": "", "KITTY_LISTEN_ON": ""}), \
+				patch("max_term.images.shutil.which", side_effect=lambda tool: "/usr/bin/" + tool if tool in ("mpv", "kitten") else None), \
+				patch("max_term.images.asyncio.create_subprocess_exec", new=AsyncMock(return_value=process)) as spawn:
+			sWhere = await self.viewer.play_video(pVideo)
+		self.assertEqual(sWhere, "во внешнем окне (mpv)")
+		self.assertEqual(spawn.await_args.args[0], "mpv")
+		self.viewer.run_process.assert_not_awaited()
+
+	async def test_video_download_failure_cleans_partial_file(self):
+		context, session = self.session_mock([b"partial", b""])
+		with patch("max_term.images.aiohttp.ClientSession", return_value=context), \
+				patch("max_term.images.MAX_VIDEO", 4):
+			with self.assertRaises(ValueError):
+				await self.viewer.download_video("https://cdn.example/video.mp4", Path(self.viewer.directory.name) / "v.mp4")
+		self.assertEqual(list(Path(self.viewer.directory.name).glob("v.mp4")), [])
+
+	async def test_video_player_missing_reports_actionable_error(self):
+		pVideo = Path(self.viewer.directory.name) / "video.mp4"
+		pVideo.write_bytes(b"data")
+		with patch("max_term.images.shutil.which", return_value=None):
+			with self.assertRaisesRegex(RuntimeError, "mpv.*xdg-open"):
+				await self.viewer.play_video(pVideo)
+
+	async def test_http_video_url_is_rejected(self):
+		with self.assertRaises(ValueError):
+			await self.viewer.download_video("http://cdn.example/video.mp4", Path(self.viewer.directory.name) / "v.mp4")
 		pImage = Path(self.viewer.directory.name) / "image '; touch unwanted.png"
 		pImage.write_bytes(PNG)
 		self.viewer.run_process = AsyncMock(return_value=(0, b"7", b""))

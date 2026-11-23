@@ -13,7 +13,7 @@ from pymax.api.messages.service import MessageService
 
 from max_term.account import CAccountBackend
 from max_term.bot import CBotBackend
-from max_term.model import CChat, CImage, CMessage, CDemoBackend
+from max_term.model import REACTIONS, CChat, CImage, CMessage, CDemoBackend
 from max_term.tui import CTerminal
 from test_tui import CScreenOutput
 
@@ -25,10 +25,10 @@ def info(counters=None, own=None):
 def catalog_frames():
 	return [InboundFrame(opcode=27, cmd=0, seq=1, payload={"sections": [
 		{"type": "STICKER", "reactions": [999]},
-		{"type": "REACTION", "reactions": [10, 11, 12, 13, 10]}]}),
+		{"type": "REACTION", "reactions": [1, 125, 7, 6, 1]}]}),
 		InboundFrame(opcode=28, cmd=0, seq=2, payload={"animojis": [
-			{"id": 10, "emoji": "❤"}, {"id": 11, "emoji": "👍"},
-			{"id": 12, "emoji": "👎"}, {"id": 13, "emoji": "😂"},
+			{"id": 1, "emoji": "👍"}, {"id": 125, "emoji": "❤️"},
+			{"id": 7, "emoji": "🤣"}, {"id": 6, "emoji": "👎"},
 			{"id": 999, "emoji": "🔥"}]})]
 
 
@@ -63,17 +63,17 @@ class CAccountReactionTests(unittest.IsolatedAsyncioTestCase):
 		service.get_reactions = self.service.get_reactions
 		app.api.messages = service
 		response = InboundFrame(opcode=178, cmd=0, seq=3, payload={"reactionInfo": {
-			"counters": [{"reaction": "❤", "count": 1}], "yourReaction": "❤"}})
+			"counters": [{"reaction": "❤️", "count": 1}], "yourReaction": "❤️"}})
 		app.invoke.side_effect = catalog_frames() + [response, response]
 		await self.backend.react(1, "7", "❤️")
-		self.assertEqual(self.message.ownReaction, "❤")
+		self.assertEqual(self.message.ownReaction, "❤️")
 		self.message.ownReaction = None
 		await self.backend.react(1, "7", "❤")
 		self.assertEqual([call.args for call in app.invoke.await_args_list], [
 			(27, {"type": "REACTION", "sync": 0}),
-			(28, {"type": "ANIMOJI", "ids": [10, 11, 12, 13]}),
-			(178, {"chatId": 1, "messageId": 7, "reaction": {"reactionType": "EMOJI", "id": "❤"}}),
-			(178, {"chatId": 1, "messageId": 7, "reaction": {"reactionType": "EMOJI", "id": "❤"}})])
+			(28, {"type": "ANIMOJI", "ids": [1, 125, 7, 6]}),
+			(178, {"chatId": 1, "messageId": 7, "reaction": {"reactionType": "EMOJI", "id": "❤️"}}),
+			(178, {"chatId": 1, "messageId": 7, "reaction": {"reactionType": "EMOJI", "id": "❤️"}})])
 
 	async def test_concurrent_catalog_requests_share_single_successful_load(self):
 		entered, release = asyncio.Event(), asyncio.Event()
@@ -92,7 +92,7 @@ class CAccountReactionTests(unittest.IsolatedAsyncioTestCase):
 			self.assertEqual(self.backend.client._app.invoke.await_count, 1)
 		finally:
 			release.set()
-		self.assertEqual(await asyncio.wait_for(asyncio.gather(first, second), 1), ["❤", "👍"])
+		self.assertEqual(await asyncio.wait_for(asyncio.gather(first, second), 1), ["❤️", "👍"])
 		self.assertEqual(self.backend.client._app.invoke.await_count, 2)
 
 	async def test_catalog_failure_is_not_cached_and_next_attempt_reloads(self):
@@ -108,7 +108,7 @@ class CAccountReactionTests(unittest.IsolatedAsyncioTestCase):
 				self.backend.callback.assert_not_awaited()
 				invoke.reset_mock(side_effect=True)
 				invoke.side_effect = catalog_frames()
-				self.assertEqual(await self.backend.resolve_reaction("❤️"), "❤")
+				self.assertEqual(await self.backend.resolve_reaction("❤️"), "❤️")
 				self.assertEqual(invoke.await_count, 2)
 
 	async def test_empty_catalogs_report_actionable_error_without_mutation(self):
@@ -140,7 +140,7 @@ class CAccountReactionTests(unittest.IsolatedAsyncioTestCase):
 	async def test_server_rejection_is_reported_without_callback_or_retry(self):
 		self.service.add_reaction.side_effect = ApiError(opcode=178, error="error.message.length", localized_message="Неверный идентификатор сообщения")
 		with self.assertRaisesRegex(RuntimeError, "MAX отклонил изменение реакции:.*error.message.length"):
-			await self.backend.react(1, "7", "😂")
+			await self.backend.react(1, "7", "🤣")
 		self.service.add_reaction.assert_awaited_once()
 		self.backend.callback.assert_not_awaited()
 		self.assertIsNone(self.message.ownReaction)
@@ -165,6 +165,18 @@ class CAccountReactionTests(unittest.IsolatedAsyncioTestCase):
 		self.assertEqual((self.message.reactions, self.message.ownReaction), ({"👍": 4}, "👍"))
 		await self.backend.refresh_reactions(self.message)
 		self.assertEqual((self.message.reactions, self.message.ownReaction), ({}, None))
+
+	async def test_empty_server_reaction_object_clears_cached_reaction_after_refresh(self):
+		# Реальный ответ сервера после снятия реакции: messagesReactions = {id: {}}.
+		# pymax превращает его в ReactionInfo.model_validate({}) с пустым
+		# model_fields_set — это «реакций нет», а не «нет данных»: кэш обязан
+		# очиститься, иначе ownReaction залипает после снятия.
+		self.message.reactions = {"🤣": 1}
+		self.message.ownReaction = "🤣"
+		self.service.get_reactions.return_value = {"7": ReactionInfo.model_validate({})}
+		await self.backend.refresh_reactions(self.message)
+		self.assertEqual((self.message.reactions, self.message.ownReaction), ({}, None))
+		self.assertEqual(self.message.reactions, {})
 
 	async def test_failed_refresh_and_unknown_message_do_not_mutate_or_publish(self):
 		self.service.get_reactions.return_value = None
@@ -458,21 +470,21 @@ class CReactionUITests(unittest.IsolatedAsyncioTestCase):
 				await wait_until(lambda: 1 in terminal.ready and terminal.history.window.render_info is not None)
 				terminal.composer.text = "Черновик"
 				self.assertIsNone(terminal.reactionSelector)
-				self.assertNotIn("[❤ 👍 👎 😂]", terminal.history.text)
+				self.assertNotIn("[↩ ❤ 👍 👎 🤣]", terminal.history.text)
 				self.assertTrue(terminal.history.text.startswith("--:-- Пётр: Без реакций\n\n--:-- 界Иван: Текст с картинкой"))
 				self.assertEqual(terminal.history.document.lines[-1], "❤ 2 👍 3")
 				self.assertEqual(len(terminal.reactionRanges), 2)
 				# Sender clicks toggle, and opening another message replaces the panel.
 				await click_sender("8")
 				self.assertEqual(terminal.reactionSelector, (1, "8"))
-				self.assertIn("Пётр: [❤ 👍 👎 😂] Без реакций", terminal.history.text)
+				self.assertIn("Пётр: [↩ ❤ 👍 👎 🤣] Без реакций", terminal.history.text)
 				# The colon itself belongs to the sender hit area.
 				await click_index(terminal.senderRanges[0][1] - 1)
 				self.assertIsNone(terminal.reactionSelector)
 				await click_sender("8")
 				await click_sender("7", secondCell=True)
 				self.assertEqual(terminal.reactionSelector, (1, "7"))
-				self.assertEqual(terminal.history.text.count("[❤ 👍 👎 😂]"), 1)
+				self.assertEqual(terminal.history.text.count("[↩ ❤ 👍 👎 🤣]"), 1)
 				self.assertIn("Пётр: Без реакций", terminal.history.text)
 				# Selection hides the panel before the backend operation completes.
 				entered, release = asyncio.Event(), asyncio.Event()
@@ -485,13 +497,13 @@ class CReactionUITests(unittest.IsolatedAsyncioTestCase):
 					await click_index(terminal.reactionRanges[1][0], secondCell=True)
 					await asyncio.wait_for(entered.wait(), 1)
 					self.assertIsNone(terminal.reactionSelector)
-					self.assertNotIn("[❤ 👍 👎 😂]", terminal.history.text)
+					self.assertNotIn("[↩ ❤ 👍 👎 🤣]", terminal.history.text)
 					self.assertFalse(release.is_set())
 				finally:
 					release.set()
 				await wait_until(lambda: terminal.sStatus == "Реакции обновлены")
 				backend.react.side_effect = None
-				for columns, reaction in ((100, "😂"), (100, "👍"), (40, "❤️"), (20, "👍"), (60, "👎")):
+				for columns, reaction in ((100, "🤣"), (100, "👍"), (40, "❤️"), (20, "👍"), (60, "👎")):
 					if terminal.reactionSelector is None:
 						await click_sender("7", secondCell=True)
 					output.nColumns = columns
@@ -499,8 +511,8 @@ class CReactionUITests(unittest.IsolatedAsyncioTestCase):
 					terminal.app._on_resize()
 					await wait_until(lambda: terminal.app.render_counter > nRender and terminal.history.window.render_info.window_width == terminal.nThumbnailWidth)
 					self.assertEqual(terminal.reactionSelector, (1, "7"))
-					self.assertIn("界Иван: [❤ 👍 👎 😂] Текст с картинкой\nВторая строка", terminal.history.text)
-					controls = terminal.reactionRanges[:4]
+					self.assertIn("界Иван: [↩ ❤ 👍 👎 🤣] Текст с картинкой\nВторая строка", terminal.history.text)
+					controls = [item for item in terminal.reactionRanges if item[4] in REACTIONS]
 					self.assertTrue(all(item[2:4] == (1, "7") for item in controls))
 					# Inter-emoji space must not trigger an action or close the panel.
 					nBefore = backend.react.await_count
@@ -512,7 +524,7 @@ class CReactionUITests(unittest.IsolatedAsyncioTestCase):
 					await wait_until(lambda: backend.react.await_count == nBefore + 1 and terminal.sStatus == "Реакции обновлены")
 					self.assertEqual(backend.react.await_args.args, (1, "7", reaction))
 					self.assertIsNone(terminal.reactionSelector)
-					self.assertNotIn("[❤ 👍 👎 😂]", terminal.history.text)
+					self.assertNotIn("[↩ ❤ 👍 👎 🤣]", terminal.history.text)
 					self.assertEqual(terminal.composer.text, "Черновик")
 					for start, stop, chatId, messageId, key in terminal.reactionRanges:
 						row, column = terminal.history.document.translate_index_to_position(start)
@@ -544,7 +556,7 @@ class CReactionUITests(unittest.IsolatedAsyncioTestCase):
 				self.assertEqual(terminal.history.text, "--:-- Другой: Другой чат")
 				await terminal.open_chat(1)
 				self.assertIsNone(terminal.reactionSelector)
-				self.assertNotIn("[❤ 👍 👎 😂]", terminal.history.text)
+				self.assertNotIn("[↩ ❤ 👍 👎 🤣]", terminal.history.text)
 				self.assertEqual(terminal.composer.text, "Черновик")
 			finally:
 				input.send_text("\x11")

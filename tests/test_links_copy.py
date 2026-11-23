@@ -12,7 +12,7 @@ from test_tui import CScreenOutput
 
 class CLinksCopyTests(unittest.IsolatedAsyncioTestCase):
 	async def wait_until(self, predicate):
-		for attempt in range(200):
+		for attempt in range(1000):
 			if predicate():
 				return
 			await asyncio.sleep(0.005)

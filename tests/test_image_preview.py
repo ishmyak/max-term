@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 
 from prompt_toolkit.input import create_pipe_input
 
-from max_term.image_preview import main, scroll_image, wait_for_close
+from max_term.image_preview import image_place, main, scroll_image, terminal_size, wait_for_close
 
 
 class CImagePreviewTests(unittest.IsolatedAsyncioTestCase):
@@ -51,12 +51,31 @@ class CImagePreviewTests(unittest.IsolatedAsyncioTestCase):
 				self.assertTrue(output.getvalue().endswith("\x1b[?1000l\x1b[?1006l"))
 
 	def test_failed_image_render_does_not_wait_and_path_is_separate_argument(self):
-		with patch("max_term.image_preview.sys.argv", ["preview", "image '; touch unwanted.png"]), patch("max_term.image_preview.subprocess.run") as run, patch("max_term.image_preview.create_input") as create:
+		with patch("max_term.image_preview.sys.argv", ["preview", "image '; touch unwanted.png"]), \
+				patch("max_term.image_preview.os.get_terminal_size", return_value=os.terminal_size((120, 30))), \
+				patch("max_term.image_preview.subprocess.run") as run, \
+				patch("max_term.image_preview.create_input") as create:
 			run.return_value.returncode = 2
 			run.return_value.stderr = b"invalid image"
 			self.assertEqual(main(), 2)
-			run.assert_called_once_with(["kitten", "icat", "--stdin=no", "image '; touch unwanted.png"], stderr=subprocess.PIPE)
+			run.assert_called_once_with(
+				["kitten", "icat", "--stdin=no", "--place", "60x15@30x7", "image '; touch unwanted.png"],
+				stderr=subprocess.PIPE)
 			create.assert_not_called()
+
+	def test_image_place_is_half_screen_proportional_and_centered(self):
+		self.assertEqual(image_place(120, 30), "60x15@30x7")
+		self.assertEqual(image_place(80, 24), "40x12@20x6")
+		self.assertEqual(image_place(79, 25), "39x12@20x6")
+		# Минимальный попап: не бывает нулевых размеров.
+		self.assertEqual(image_place(3, 2), "1x1@1x0")
+		self.assertEqual(image_place(1, 1), "1x1@0x0")
+
+	def test_terminal_size_falls_back_when_terminal_does_not_report(self):
+		with patch("max_term.image_preview.os.get_terminal_size", side_effect=OSError):
+			self.assertEqual(terminal_size(), (80, 24))
+		with patch("max_term.image_preview.os.get_terminal_size", return_value=os.terminal_size((0, 0))):
+			self.assertEqual(terminal_size(), (80, 24))
 
 	def test_real_preview_process_keeps_tty_open_until_a_new_click(self):
 		with tempfile.TemporaryDirectory() as directory:

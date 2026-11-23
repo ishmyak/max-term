@@ -118,7 +118,7 @@ class CNotificationTests(unittest.IsolatedAsyncioTestCase):
 
 	async def test_unsupported_output_does_not_enable_focus_reporting(self):
 		for bVt100, sTerm in ((False, "xterm-256color"), (True, "dumb")):
-			with self.subTest(vt100=bVt100, term=sTerm), patch.dict(os.environ, {"TERM": sTerm}):
+			with self.subTest(vt100=bVt100, term=sTerm), patch.dict(os.environ, {"TERM": sTerm, "KITTY_WINDOW_ID": ""}):
 				stream = StringIO()
 				output = Vt100_Output(stream, lambda: Size(rows=24, columns=80), enable_cpr=False) if bVt100 else DummyOutput()
 				terminal = CTerminal(CDemoBackend(), "test", input=DummyInput(), output=output)

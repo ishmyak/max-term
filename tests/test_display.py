@@ -1,7 +1,8 @@
 import asyncio
 from io import StringIO
+import os
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from prompt_toolkit.data_structures import Size
 from prompt_toolkit.input import create_pipe_input
@@ -30,11 +31,14 @@ class CDisplayTests(unittest.IsolatedAsyncioTestCase):
 		self.assertIn(sSource, sFormatted)
 		sProof = format_message(CMessage("proof", 1, "Иван", "⚠️ главные правила ❤️ телефон"))
 		self.assertNotEqual(get_cwidth(sProof), wcswidth(sProof))
-		with create_pipe_input() as input:
+		with create_pipe_input() as input, patch.dict(os.environ, {"KITTY_WINDOW_ID": ""}):
 			stream = StringIO()
 			dimensions = [Size(rows=30, columns=120)]
 			backend = CDemoBackend()
 			backend.messages = [message]
+			# KITTY_WINDOW_ID отключён: без него CTerminal не включает режим
+			# превью, и маркеры [Картинка n · F2] остаются в тексте истории
+			# независимо от того, из какого окружения запущены тесты.
 			terminal = CTerminal(backend, "test", input=input, output=Vt100_Output(stream, lambda: dimensions[0], term="xterm-256color", enable_cpr=False))
 			terminal.imageViewer = MagicMock()
 			terminal.history.control.onImageClick = MagicMock(wraps=terminal.history.control.onImageClick)

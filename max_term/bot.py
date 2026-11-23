@@ -5,10 +5,10 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from .model import CChat, CImage, CMessage, safe_text
+from .model import CChat, CFileAttachment, CImage, CMessage, CBackendBase, safe_text
 
 
-class CBotBackend:
+class CBotBackend(CBackendBase):
 	"""Официальный Bot API. GET /chats отсутствует в актуальном API."""
 	def __init__(self, sToken, chatIds=(), sCaFile=None):
 		self.sToken = sToken
@@ -36,13 +36,33 @@ class CBotBackend:
 		sName = sender.get("name") or sender.get("first_name") or str(sender.get("user_id", "?"))
 		sText = body.get("text") or ""
 		images = []
+		files = []
 		for attachment in body.get("attachments") or []:
 			sUrl = (attachment.get("payload") or {}).get("url")
-			if attachment.get("type") == "image" and sUrl:
+			sType = attachment.get("type", "вложение")
+			if sType == "image" and sUrl:
 				images.append(CImage(sUrl))
+			elif sType == "call":
+				# Звонок: показываем трубку вместо технического маркера [call].
+				sText += " 📞"
+			elif sType == "file":
+				# Файл: имя и размер показываем в чате, ссылка для скачивания
+				# приходит вместе с вложением.
+				payload = attachment.get("payload") or {}
+				if not sUrl:
+					sText += " [file]"
+					continue
+				sFile = payload.get("name") or urlsplit(sUrl).path.rsplit("/", 1)[-1] or "файл"
+				files.append(CFileAttachment(sFile, size=payload.get("size", 0) or 0, url=sUrl))
 			else:
-				sText += f" [{attachment.get('type', 'вложение')}]"
-		return CMessage(str(body.get("mid", "")), nChatId, sName, sText, message.get("timestamp", 0), images)
+				sText += f" [{sType}]"
+		return CMessage(str(body.get("mid", "")), nChatId, sName, sText.strip(), message.get("timestamp", 0), images, files)
+
+	async def file_url(self, file):
+		"""Прямой URL файла в Bot API: ссылка приходит вместе с вложением."""
+		if getattr(file, "kind", "image") != "file" or not getattr(file, "url", ""):
+			raise RuntimeError("MAX не вернул ссылку на файл. Обновите историю чата.")
+		return file.url
 
 	async def deliver(self, message):
 		self.chats.setdefault(message.chatId, CChat(message.chatId, f"Чат {message.chatId}"))
@@ -113,7 +133,9 @@ class CBotBackend:
 		self.uploadTokens[image.path] = sToken
 		return sToken
 
-	async def send(self, chatId, sText, attachments=()):
+	async def send(self, chatId, sText, attachments=(), replyTo=None):
+		if replyTo is not None:
+			raise NotImplementedError("Ответы доступны в режиме личного аккаунта и деморежиме.")
 		if len(sText) > 4000:
 			raise ValueError("Bot API допускает не более 4000 символов.")
 		body = {"text": sText}

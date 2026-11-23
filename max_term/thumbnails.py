@@ -1,5 +1,6 @@
 import base64
 import fcntl
+import logging
 import math
 import secrets
 import struct
@@ -38,7 +39,10 @@ class CThumbnailRenderer:
 			self.nNextId += 1
 			self.nLayoutVersion += 1
 		except Exception:
+			# Превью молча пропадало из чата: при любой ошибке загрузки/генерации
+			# миниатюры оставляем след в логе, чтобы такие случаи были diagnosable.
 			self.failed.add(image.url)
+			logging.getLogger(__name__).exception("Не удалось подготовить миниатюру %s", image.url)
 		finally:
 			self.pending.discard(image.url)
 			self.app.invalidate()
