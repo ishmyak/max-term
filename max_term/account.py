@@ -4,7 +4,7 @@ import os
 import logging
 from pathlib import Path
 
-from .model import CChat, CFileAttachment, CImage, CMessage, CReply, CBackendBase, safe_text, reaction_key
+from .model import CChat, CFileAttachment, CImage, CMessage, CReply, CSharePreview, CBackendBase, safe_text, reaction_key
 
 
 from .logging_setup import configure_sdk_logging
@@ -36,6 +36,10 @@ class CAccountBackend(CBackendBase):
 		self.connectionLock = asyncio.Lock()
 		self.connectionHandler = None
 		self.bClosing = False
+		self.bOnlineDesired = None
+		self.presence = {}
+		self.presenceCallback = None
+		self.botIds = set()
 		self.nameLock = asyncio.Lock()
 		self.nameRetryAfter = {}
 		self.reactionLocks = defaultdict(asyncio.Lock)
@@ -74,8 +78,8 @@ class CAccountBackend(CBackendBase):
 				raise
 
 	@staticmethod
-	def collect_attachments(items, images, files, nChatId, sMessageId, sText, pins=None):
-		"""Разложить вложения по images/files; вернуть текст с маркерами."""
+	def collect_attachments(items, images, files, nChatId, sMessageId, sText, pins=None, shares=None):
+		"""Разложить вложения по images/files/shares; вернуть текст с маркерами."""
 		for item in items or []:
 			sType = getattr(item, "type", "вложение")
 			if sType == "PHOTO" and getattr(item, "base_url", None):
@@ -99,6 +103,13 @@ class CAccountBackend(CBackendBase):
 					pins.append(int(nPinnedId))
 				else:
 					sText += " [CONTROL]"
+			elif sType == "SHARE":
+				# Превью ссылки: рисуется подчёркнутой кликабельной строкой.
+				sUrl = getattr(item, "url", None)
+				if sUrl and shares is not None:
+					shares.append(CSharePreview(sUrl, getattr(item, "title", None) or ""))
+				else:
+					sText += " [SHARE]"
 			elif sType == "FILE":
 				# Файл: имя и размер показываем в чате, скачивание — по клику.
 				files.append(CFileAttachment(
@@ -116,9 +127,10 @@ class CAccountBackend(CBackendBase):
 		images = []
 		files = []
 		pins = []
+		shares = []
 		nChatId = message.chat_id if message.chat_id is not None else chatId
 		try:
-			sText = self.collect_attachments(message.attaches, images, files, nChatId, str(message.id), sText, pins)
+			sText = self.collect_attachments(message.attaches, images, files, nChatId, str(message.id), sText, pins, shares)
 		except Exception:
 			# Сообщение не должно теряться из-за одного битого вложения:
 			# логируем и продолжаем без него.
@@ -131,11 +143,11 @@ class CAccountBackend(CBackendBase):
 			source = getattr(link, "message", None)
 			if source is not None and getattr(source, "id", None) is not None:
 				try:
-					sText = self.collect_attachments(source.attaches, images, files, nChatId, str(message.id), sText, pins)
+					sText = self.collect_attachments(source.attaches, images, files, nChatId, str(message.id), sText, pins, shares)
 				except Exception:
 					logger.exception("Не удалось разобрать пересланные вложения сообщения id=%s", message.id)
 		sSender = "Вы" if self.myUserId is not None and message.sender == self.myUserId else self.userNames.get(message.sender, str(message.sender) if message.sender is not None else "Неизвестный отправитель")
-		converted = CMessage(str(message.id), nChatId, sSender, sText.strip(), message.time or 0, images, files, pins=pins)
+		converted = CMessage(str(message.id), nChatId, sSender, sText.strip(), message.time or 0, images, files, pins=pins, shares=shares)
 		if link is not None and getattr(link, "type", None) == "REPLY":
 			source = getattr(link, "message", None)
 			if source is not None and getattr(source, "id", None) is not None:
@@ -146,8 +158,76 @@ class CAccountBackend(CBackendBase):
 			self.merge_reactions(converted, info)
 		return converted
 
+	def _keep_offline(self):
+		"""Выключить статус «в сети»: интерактивность сессии off.
+
+		Из-за первого PING, уходящего сразу после handshake, основной флаг
+		выставляется заранее (см. _preset_offline); эта страховка закрывает
+		случай, когда приватный конфиг pymax недоступен. Если пользователь
+		включил показ статуса клавишей F8 (self.bOnlineDesired), выбор не
+		отменяется. «Вернуть онлайн»: env MAX_TERM_ONLINE=1.
+		"""
+		if os.environ.get("MAX_TERM_ONLINE") == "1" or self.bOnlineDesired:
+			return
+		try:
+			self.client.set_presence(online=False)
+		except Exception:
+			logger.warning("Не удалось выставить оффлайн-присутствие MAX", exc_info=True)
+
+	async def _preset_offline(self):
+		"""Заблаговременно выставить interactive=False до LOGIN и первого PING.
+
+		MAX определяет «в сети» по флагу interactive, который шлётся в LOGIN
+		и в каждый PING; PING-цикл стартует раньше, чем connect() вернётся,
+		поэтому полагаться только на set_presence после входа нельзя. Флаг
+		правится в конфиге клиента напрямую (приватное API pymax); при его
+		изменении сработает _keep_offline после входа.
+		"""
+		if os.environ.get("MAX_TERM_ONLINE") == "1":
+			return
+		try:
+			config = getattr(self.client, "_config", None)
+			if config is None:
+				config = await self.client._prepare_config()
+				self.client._config = config
+			config.interactive = False
+		except Exception:
+			logger.warning("Не удалось выставить interactive=False до входа; применю после connect", exc_info=True)
+
+	async def set_online(self, bOnline):
+		"""Переключить показ статуса «в сети» (интерактивность сессии).
+
+		Флаг interactive уходит серверу в LOGIN и штатных PING-ах (раз в
+		30 с); чтобы статус сменился сразу, после смены флага отправляем
+		PING немедленно — как это делает штатный _ping_loop. Выбор
+		запоминается и применяется при переподключении (reconnect).
+		"""
+		bOnline = bool(bOnline)
+		self.bOnlineDesired = bOnline
+		try:
+			self.client.set_presence(online=bOnline)
+		except Exception:
+			logger.warning("Не удалось сменить интерактивность сессии MAX", exc_info=True)
+		app = getattr(self.client, "_app", None)
+		if app is not None and getattr(app, "started", False) and app.connection.is_open:
+			try:
+				from pymax.protocol import Opcode
+				await app.invoke(opcode=Opcode.PING, payload={"interactive": bOnline}, timeout=30)
+			except Exception:
+				# Флаг уже выставлен: сервер увидит его со следующим штатным PING.
+				logger.warning("PING статуса не прошёл; статус применится со следующим штатным PING")
+
 	async def connect(self, callback):
 		self.callback = callback
+
+		@self.client.on_presence()
+		async def on_presence(event, client):
+			self.presence[event.user_id] = {"seen": event.presence.seen, "status": event.presence.status}
+			if self.presenceCallback is not None:
+				try:
+					self.presenceCallback(event.user_id)
+				except Exception:
+					logger.warning("Ошибка колбэка присутствия", exc_info=True)
 
 		@self.client.on_message()
 		async def on_message(message, client):
@@ -178,9 +258,11 @@ class CAccountBackend(CBackendBase):
 			await self.callback(message)
 
 		print("Подключение к личному аккаунту MAX. При первом входе подтвердите QR в приложении MAX или введите SMS-код.")
+		await self._preset_offline()
 		await self.client.connect()
 		if not self.client.is_connected or self.client.me is None:
 			raise ConnectionError("Вход в MAX не завершён: профиль не получен. Повторите запуск клиента.")
+		self._keep_offline()
 		self.myUserId = self.client.me.contact.id
 		print("Вход в MAX завершён. Открываю переписку…", flush=True)
 		self.monitorTask = asyncio.create_task(self.monitor())
@@ -214,6 +296,13 @@ class CAccountBackend(CBackendBase):
 			await asyncio.wait_for(self.client.connect(), 40)
 			if not self.client.is_connected or self.client.me is None:
 				raise ConnectionError("MAX не вернул профиль при восстановлении связи.")
+			self._keep_offline()
+			if self.bOnlineDesired:
+				# Пользователь включил показ статуса F8 — вернуть выбор после reconnect.
+				try:
+					self.client.set_presence(online=True)
+				except Exception:
+					logger.warning("Не удалось вернуть онлайн-присутствие после reconnect", exc_info=True)
 			self.myUserId = self.client.me.contact.id
 
 	def cache_message(self, message, nHistoryVersion=None):
@@ -403,12 +492,18 @@ class CAccountBackend(CBackendBase):
 		result = []
 		for chat in chats:
 			sTitle = chat.title
+			nContactId = None
 			if not sTitle and chat.type == "DIALOG":
 				names = [self.userNames[userId] for userId in chat.participants if userId != self.myUserId and userId in self.userNames]
 				sTitle = ", ".join(names)
 				if not sTitle and set(chat.participants) == {self.myUserId}:
 					sTitle = "Избранное"
-			result.append(CChat(chat.id, sTitle or f"Диалог {chat.id}"))
+				# Кружок присутствия — только личный диалог с человеком: боты и
+				# сервисные аккаунты всегда «онлайн», каналы — отдельный тип.
+				contacts = [userId for userId in chat.participants if userId != self.myUserId and userId not in self.botIds]
+				if len(contacts) == 1:
+					nContactId = contacts[0]
+			result.append(CChat(chat.id, sTitle or f"Диалог {chat.id}", nContactId))
 		return result
 
 	async def load_names(self, userIds):
@@ -428,15 +523,53 @@ class CAccountBackend(CBackendBase):
 					if userId not in self.userNames:
 						self.nameRetryAfter[userId] = asyncio.get_running_loop().time() + 60
 
+	async def refresh_presence(self, userIds):
+		"""Обновить кэш присутствия контактов запросом CONTACT_PRESENCE.
+
+		MAX отдаёт присутствие точечно: {"contactIds": [...]} → в ответе
+		{"presence": {userId: {"seen": ..., "status": ...}}}. Код status 1/2/3
+		означает активную сессию, None/0 — контакт не в сети.
+		"""
+		userIds = sorted({userId for userId in userIds if userId is not None and userId > 0 and userId != self.myUserId})
+		if not userIds:
+			return
+		app = getattr(self.client, "_app", None)
+		if app is None or not getattr(app, "started", False):
+			return
+		from pymax.protocol import Opcode
+		for nOffset in range(0, len(userIds), 100):
+			batch = userIds[nOffset:nOffset + 100]
+			try:
+				response = await asyncio.wait_for(app.invoke(opcode=Opcode.CONTACT_PRESENCE, payload={"contactIds": batch}, timeout=15), 15)
+				presence = (response.payload or {}).get("presence") or {}
+				for sUserId, dData in presence.items():
+					self.presence[int(sUserId)] = dict(dData)
+			except Exception as error:
+				logger.warning("Не удалось обновить присутствие контактов: %s", error)
+
+	def is_online(self, userId):
+		"""Контакт в сети, если сервер сообщил активную сессию (status 1/2/3)."""
+		dData = self.presence.get(userId)
+		if not dData:
+			return False
+		return dData.get("status") not in (None, 0)
+
 	def cache_names(self, users):
 		for user in users:
 			if user is None:
 				continue
+			options = getattr(user, "options", None) or []
+			if "BOT" in options or "SERVICE_ACCOUNT" in options:
+				self.botIds.add(user.id)
 			for name in user.names:
 				sName = (name.name or " ".join(part for part in (name.first_name, name.last_name) if part)).strip()
 				if sName:
 					self.userNames[user.id] = sName
 					break
+
+	def is_bot(self, userId):
+		"""Контакт — бот или сервисный аккаунт (не человек)."""
+		return userId in self.botIds
 
 	async def history(self, chatId, nCount=30):
 		async with self.reactionSyncLock:

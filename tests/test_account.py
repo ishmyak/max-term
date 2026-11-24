@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 from pymax import WebClient
 from pymax.protocol import InboundFrame, Opcode
@@ -198,6 +198,205 @@ class CAccountTests(unittest.IsolatedAsyncioTestCase):
 		converted = self.backend.convert(message)
 		self.assertEqual(converted.pins, [888])
 
+	async def test_offline_presence_set_before_connect_and_kept_after(self):
+		self.backend.client = MagicMock()
+		self.backend.client._config = None
+		self.backend.client._prepare_config = AsyncMock(return_value=SimpleNamespace(interactive=True))
+		await self.backend._preset_offline()
+		self.backend.client._prepare_config.assert_awaited_once()
+		self.assertFalse(self.backend.client._config.interactive)
+		self.backend._keep_offline()
+		self.backend.client.set_presence.assert_called_once_with(online=False)
+
+	async def test_offline_presence_keeps_existing_config_flag(self):
+		self.backend.client = MagicMock()
+		self.backend.client._config = SimpleNamespace(interactive=True)
+		await self.backend._preset_offline()
+		self.backend.client._prepare_config.assert_not_called()
+		self.assertFalse(self.backend.client._config.interactive)
+		self.backend._keep_offline()
+		self.backend.client.set_presence.assert_called_once_with(online=False)
+
+	async def test_online_mode_env_disables_offline_presence(self):
+		with patch.dict(os.environ, {"MAX_TERM_ONLINE": "1"}):
+			self.backend.client = MagicMock()
+			self.backend.client._config = None
+			await self.backend._preset_offline()
+			self.backend.client._prepare_config.assert_not_called()
+			self.backend._keep_offline()
+			self.backend.client.set_presence.assert_not_called()
+			self.assertIsNone(self.backend.client._config)
+
+	async def test_offline_presence_falls_back_after_connect_when_preset_fails(self):
+		self.backend.client = MagicMock()
+		self.backend.client._config = None
+		self.backend.client._prepare_config = AsyncMock(side_effect=RuntimeError("приватное API изменилось"))
+		await self.backend._preset_offline()
+		self.backend._keep_offline()
+		self.backend.client.set_presence.assert_called_once_with(online=False)
+
+	async def test_connect_sets_offline_presence(self):
+		self.backend.client = MagicMock()
+		self.backend.client.is_connected = True
+		self.backend.client.me = SimpleNamespace(contact=SimpleNamespace(id=42))
+		self.backend.client.connect = AsyncMock()
+		self.backend.client._config = None
+		self.backend.client._prepare_config = AsyncMock(return_value=SimpleNamespace(interactive=True))
+		await self.backend.connect(print)
+		self.backend.client._prepare_config.assert_awaited_once()
+		self.backend.client.set_presence.assert_called_once_with(online=False)
+
+	async def test_set_online_toggles_presence_and_pings_immediately(self):
+		self.backend.client = MagicMock()
+		self.backend.client._app = SimpleNamespace(started=True, connection=SimpleNamespace(is_open=True), invoke=AsyncMock())
+		await self.backend.set_online(True)
+		self.backend.client.set_presence.assert_called_once_with(online=True)
+		self.assertTrue(self.backend.bOnlineDesired)
+		self.assertEqual(self.backend.client._app.invoke.await_args.kwargs["payload"], {"interactive": True})
+		await self.backend.set_online(False)
+		self.assertEqual(self.backend.client.set_presence.call_args_list, [call(online=True), call(online=False)])
+		self.assertFalse(self.backend.bOnlineDesired)
+		self.assertEqual(self.backend.client._app.invoke.await_args.kwargs["payload"], {"interactive": False})
+
+	async def test_set_online_skips_ping_when_connection_closed(self):
+		self.backend.client = MagicMock()
+		self.backend.client._app = SimpleNamespace(started=True, connection=SimpleNamespace(is_open=False), invoke=AsyncMock())
+		await self.backend.set_online(True)
+		self.backend.client.set_presence.assert_called_once_with(online=True)
+		self.backend.client._app.invoke.assert_not_awaited()
+
+	async def test_set_online_without_runtime_sets_flag_only(self):
+		self.backend.client = MagicMock()
+		self.backend.client._app = None
+		await self.backend.set_online(True)
+		self.backend.client.set_presence.assert_called_once_with(online=True)
+
+	async def test_refresh_presence_parses_snapshot_and_online_flag(self):
+		self.backend.client = MagicMock()
+		self.backend.client._app = SimpleNamespace(started=True, invoke=AsyncMock(return_value=SimpleNamespace(payload={
+			"presence": {"42": {"seen": 100, "status": 2}, "7": {"seen": 99}},
+		})))
+		self.backend.myUserId = 1
+		await self.backend.refresh_presence([42, 7])
+		self.assertEqual(self.backend.presence[42], {"seen": 100, "status": 2})
+		self.assertEqual(self.backend.presence[7], {"seen": 99})
+		self.assertTrue(self.backend.is_online(42))
+		self.assertFalse(self.backend.is_online(7))
+		self.assertFalse(self.backend.is_online(424242))
+
+	async def test_refresh_presence_accepts_active_status_codes(self):
+		for n, status in ((1000, 1), (2000, 2), (3000, 3)):
+			self.backend.presence[n] = {"seen": 1, "status": status}
+		self.backend.presence[4000] = {"seen": 1, "status": None}
+		self.backend.presence[4001] = {"seen": 1, "status": 0}
+		self.backend.presence[4002] = {}  # пустая запись — не «в сети»
+		for nId in (1000, 2000, 3000):
+			self.assertTrue(self.backend.is_online(nId))
+		for nId in (4000, 4001, 4002, 9999):
+			self.assertFalse(self.backend.is_online(nId))
+
+	async def test_refresh_presence_skips_empty_and_self_ids(self):
+		self.backend.client = MagicMock()
+		self.backend.client._app = SimpleNamespace(started=True, invoke=AsyncMock())
+		self.backend.myUserId = 1
+		await self.backend.refresh_presence([None, -5, 1])
+		self.backend.client._app.invoke.assert_not_awaited()
+
+	async def test_refresh_presence_handles_api_error_silently(self):
+		self.backend.client = MagicMock()
+		self.backend.client._app = SimpleNamespace(started=True, invoke=AsyncMock(side_effect=RuntimeError("нет сети")))
+		self.backend.myUserId = 1
+		await self.backend.refresh_presence([42])
+		self.assertEqual(self.backend.presence, {})
+
+	async def test_presence_event_updates_cache_and_calls_callback(self):
+		self.backend.client = MagicMock()
+		self.backend.client.is_connected = True
+		self.backend.client.me = SimpleNamespace(contact=SimpleNamespace(id=42))
+		self.backend.client.connect = AsyncMock()
+		self.backend.client._config = None
+		self.backend.client._prepare_config = AsyncMock(return_value=SimpleNamespace(interactive=True))
+		captured = []
+		self.backend.client.on_presence = MagicMock(side_effect=lambda: (lambda handler: (captured.append(handler), handler)[1]))
+		nCalls = []
+		self.backend.presenceCallback = lambda userId: nCalls.append(userId)
+		await self.backend.connect(print)
+		self.assertEqual(len(captured), 1)
+		await captured[0](SimpleNamespace(user_id=7, presence=SimpleNamespace(seen=111, status=2)), None)
+		self.assertEqual(self.backend.presence[7], {"seen": 111, "status": 2})
+		self.assertEqual(nCalls, [7])
+
+	async def test_list_chats_sets_contact_id_for_dialogs(self):
+		chatDialog = SimpleNamespace(id=10, title="", type="DIALOG", participants=[1, 7])
+		chatSelf = SimpleNamespace(id=11, title="", type="DIALOG", participants=[1])
+		chatGroup = SimpleNamespace(id=12, title="Команда", type="CHAT", participants=[1, 7, 8])
+		chatChannel = SimpleNamespace(id=13, title="Канал", type="CHANNEL", participants=[1])
+		self.backend.client = MagicMock()
+		self.backend.client.fetch_chats = AsyncMock(return_value=[chatDialog, chatSelf, chatGroup, chatChannel])
+		self.backend.client.me = SimpleNamespace(contact=SimpleNamespace(id=1))
+		self.backend.client.contacts = []
+		self.backend.load_names = AsyncMock()
+		self.backend.userNames = {7: "Пётр", 8: "Иван"}
+		chats = await self.backend.list_chats()
+		self.assertEqual(chats[0].nContactId, 7)
+		self.assertEqual(chats[0].title, "Пётр")
+		self.assertIsNone(chats[1].nContactId)
+		self.assertEqual(chats[1].title, "Избранное")
+		self.assertIsNone(chats[2].nContactId)
+		self.assertIsNone(chats[3].nContactId)
+
+	async def test_bots_are_detected_from_profile_options(self):
+		from types import SimpleNamespace as NS
+		userBot = NS(id=7, options=["TT", "ONEME", "OFFICIAL", "BOT", "HAS_WEBAPP"], names=[NS(name="Робот", first_name="", last_name="")])
+		userService = NS(id=8, options=["SERVICE_ACCOUNT", "TT", "ONEME"], names=[NS(name="Сервис", first_name="", last_name="")])
+		userMan = NS(id=9, options=["TT", "ONEME"], names=[NS(name="Пётр", first_name="", last_name="")])
+		self.backend.cache_names([userBot, userService, userMan])
+		self.assertTrue(self.backend.is_bot(7))
+		self.assertTrue(self.backend.is_bot(8))
+		self.assertFalse(self.backend.is_bot(9))
+		self.assertEqual(self.backend.userNames.get(9), "Пётр")
+
+	async def test_list_chats_skips_presence_dot_for_bot_dialogs(self):
+		chatBot = SimpleNamespace(id=20, title="", type="DIALOG", participants=[1, 7])
+		chatMan = SimpleNamespace(id=21, title="", type="DIALOG", participants=[1, 9])
+		self.backend.client = MagicMock()
+		self.backend.client.fetch_chats = AsyncMock(return_value=[chatBot, chatMan])
+		self.backend.client.me = SimpleNamespace(contact=SimpleNamespace(id=1))
+		self.backend.client.contacts = []
+		self.backend.load_names = AsyncMock()
+		self.backend.userNames = {7: "Робот", 9: "Пётр"}
+		self.backend.botIds = {7}
+		chats = await self.backend.list_chats()
+		self.assertIsNone(chats[0].nContactId)
+		self.assertEqual(chats[1].nContactId, 9)
+
+	async def test_share_attachment_becomes_link_preview(self):
+		message = SimpleNamespace(id=7, chat_id=-100, sender=42, text="", time=1000, attaches=[
+			SimpleNamespace(type="SHARE", url="https://example.com/page", title="Пример"),
+		])
+		converted = self.backend.convert(message)
+		self.assertEqual(len(converted.shares), 1)
+		self.assertEqual(converted.shares[0].url, "https://example.com/page")
+		self.assertEqual(converted.shares[0].title, "Пример")
+		self.assertNotIn("[SHARE]", converted.text)
+
+	async def test_share_without_url_stays_technical_marker(self):
+		message = SimpleNamespace(id=7, chat_id=-100, sender=42, text="", time=1000, attaches=[
+			SimpleNamespace(type="SHARE", url=None, title="Без ссылки"),
+		])
+		converted = self.backend.convert(message)
+		self.assertEqual(converted.shares, [])
+		self.assertIn("[SHARE]", converted.text)
+
+	async def test_forward_share_is_collected_from_source_message(self):
+		source = SimpleNamespace(id=5, chat_id=-100, sender=42, text="", time=1000,
+			attaches=[SimpleNamespace(type="SHARE", url="max.ru/docs", title="Доки")])
+		message = SimpleNamespace(id=7, chat_id=-100, sender=42, text="переслано", time=1000,
+			attaches=[], link=SimpleNamespace(type="FORWARD", message=source))
+		converted = self.backend.convert(message)
+		self.assertEqual(len(converted.shares), 1)
+		self.assertEqual(converted.shares[0].url, "max.ru/docs")
+
 	async def test_broken_attachment_does_not_lose_message_and_is_logged(self):
 		message = SimpleNamespace(id=7, chat_id=-100, sender=42, text="Осталось", time=1000)
 		with patch.object(self.backend, "collect_attachments", side_effect=RuntimeError("битое вложение")), \
@@ -361,6 +560,17 @@ class CAccountTests(unittest.IsolatedAsyncioTestCase):
 		self.backend.client.close.assert_awaited_once()
 		self.backend.client.connect.assert_awaited_once()
 		self.assertEqual(self.backend.myUserId, 42)
+
+	async def test_reconnect_restores_online_status_chosen_by_f8(self):
+		self.backend.client = MagicMock()
+		self.backend.client.close = AsyncMock()
+		self.backend.client.connect = AsyncMock()
+		self.backend.client.me = SimpleNamespace(contact=SimpleNamespace(id=42))
+		self.backend.client._app = SimpleNamespace(started=True, connection=SimpleNamespace(is_open=True), invoke=AsyncMock())
+		await self.backend.set_online(True)
+		self.backend.client.set_presence.reset_mock()
+		await self.backend.reconnect()
+		self.backend.client.set_presence.assert_called_once_with(online=True)
 
 	async def test_offline_send_is_not_retried(self):
 		self.backend.client = MagicMock()

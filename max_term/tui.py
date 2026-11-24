@@ -4,6 +4,12 @@ import logging
 from collections import defaultdict, OrderedDict
 from dataclasses import dataclass, replace
 
+logger = logging.getLogger(__name__)
+
+
+# Частота фонового опроса присутствия контактов (страховка к push-событиям).
+PRESENCE_POLL_SECONDS = 120
+
 
 @dataclass
 class CAttachmentChoice:
@@ -16,9 +22,9 @@ import re
 import shutil
 import webbrowser
 
-# Единый текст подсказок футера: тесты завязаны на «F2: вложения»,
+# Единый текст подсказок футера: только F-клавиши; тесты завязаны на «F2: вложения»,
 # изменения раскладки клавиш правятся здесь, а не в layout-выражении.
-FOOTER_HINTS = " F2: вложения · F3: панели · F6: файл · Ctrl+V: вставить · Tab: панели · ↑↓ Enter: чат · Ctrl+F: поиск · PgUp/PgDn: история · Alt+R: ответ · F4: 100 сообщений · F5: обновить · Ctrl+Q: выход"
+FOOTER_HINTS = " F2: вложения · F3: панели · F6: файл · F4: 100 сообщений · F5: обновить · F8: статус"
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.application.current import get_app
@@ -89,6 +95,7 @@ class CReactionProcessor(Processor):
 		nEnd = nOffset + len(ti.document.lines[ti.lineno])
 		ranges = [(nStart, nStop) for nStart, nStop in self.terminal.ownReactionRanges if nStart < nEnd and nStop > nOffset]
 		links = [(nStart, nStop) for nStart, nStop, sUrl in self.terminal.linkRanges if nStart < nEnd and nStop > nOffset]
+		shares = [(nStart, nStop) for nStart, nStop, sUrl in self.terminal.shareRanges if nStart < nEnd and nStop > nOffset]
 		replies = [(nStart, nStop) for nStart, nStop, *_ in self.terminal.replyLineRanges if nStart < nEnd and nStop > nOffset]
 		pins = [(nStart, nStop) for nStart, nStop, *_ in self.terminal.pinnedRanges if nStart < nEnd and nStop > nOffset]
 		fragments = []
@@ -101,9 +108,10 @@ class CReactionProcessor(Processor):
 				bOwn = any(nStart <= nOffset < nEnd for nStart, nEnd in ranges)
 				sDisplay = display_character(character)
 				bLink = any(nStart <= nOffset < nStop for nStart, nStop in links)
+				bShare = any(nStart <= nOffset < nStop for nStart, nStop in shares)
 				bReply = any(nStart <= nOffset < nStop for nStart, nStop in replies)
 				bPin = any(nStart <= nOffset < nStop for nStart, nStop in pins)
-				fragments.append((sStyle + (" class:reaction.own" if bOwn else "") + (" class:reply" if bReply else "") + (" class:pin" if bPin else "") + (" class:link" if bLink else ""), sDisplay))
+				fragments.append((sStyle + (" class:reaction.own" if bOwn else "") + (" class:reply" if bReply else "") + (" class:pin" if bPin else "") + (" class:link" if (bLink or bShare) else ""), sDisplay))
 				displayToSource.extend([nSource] * len(sDisplay))
 				nSource += 1
 				nOffset += 1
@@ -155,6 +163,7 @@ class CTerminal:
 		self.bErrorVisible = False
 		self.errorTimer = None
 		self.errorTask = None
+		self.presenceTask = None
 		self.chatId = None
 		self.chats = {}
 		self.messages = defaultdict(dict)
@@ -166,6 +175,8 @@ class CTerminal:
 		self.nHighlighted = 0
 		self.bSending = False
 		self.bRefreshing = False
+		# Стартовый показ статуса «в сети»: по умолчанию скрыт (см. _preset_offline).
+		self.bOnlineStatus = os.environ.get("MAX_TERM_ONLINE") == "1"
 		self.bWindowFocused = True
 		self.bFocusReporting = False
 		self.bKittyMapping = False
@@ -186,6 +197,7 @@ class CTerminal:
 		self.reactionRanges = []
 		self.senderRanges = []
 		self.linkRanges = []
+		self.shareRanges = []
 		self.reactionSelector = None
 		self.ownReactionRanges = []
 		self.replyLineRanges = []
@@ -245,7 +257,7 @@ class CTerminal:
 			VSplit([ConditionalContainer(self.leftPane, filter=Condition(lambda: self.bChatsVisible)), self.rightPane]),
 			ConditionalContainer(HSplit([
 				Window(FormattedTextControl(lambda: single_line(self.sStatus)), height=1, style="class:status"),
-				Window(FormattedTextControl(FOOTER_HINTS), height=1, style="class:footer"),
+				Window(FormattedTextControl(self.footer_fragments), height=1, style="class:footer"),
 			]), filter=Condition(lambda: self.bChromeVisible)),
 		]), floats=[Float(left=2, right=2, top=2, bottom=2,
 			content=ConditionalContainer(imagePicker, filter=Condition(lambda: self.bImagePickerOpen))),
@@ -258,8 +270,11 @@ class CTerminal:
 			"header": "bg:#30465f #ffffff bold",
 			"status": "bg:#263544 #ffffff",
 			"footer": "bg:#30465f #ffffff",
+			"footer.online": "bg:#30465f fg:#7bc96f bold",
 			"chat.current": "#5fd7ff bold",
 			"chat.highlight": "bg:#40576f #ffffff bold",
+			"chat.online": "fg:#7bc96f",
+			"chat.offline": "fg:#5a6472",
 			"frame.label": "#5fd7ff bold",
 			"image-picker": "bg:#263544 #ffffff",
 			"reaction.own": "bg:#666666 #ffffff",
@@ -389,6 +404,12 @@ class CTerminal:
 		sSearch = self.search.text.casefold()
 		return [chat for chat in self.chats.values() if sSearch in chat.title.casefold()]
 
+	def footer_fragments(self):
+		"""Нижнее меню: подсказки F-клавиш; при включённом «в сети» — зелёный кружок."""
+		if self.bOnlineStatus:
+			return [("class:footer.online", " ● Онлайн "), ("", FOOTER_HINTS)]
+		return [("", FOOTER_HINTS)]
+
 	def filter_changed(self, buffer):
 		self.nHighlighted = 0
 		self.app.invalidate()
@@ -438,6 +459,10 @@ class CTerminal:
 					return None
 				return NotImplemented
 			fragments.append((sStyle, sPrefix + sUnread + single_line(chat.title), on_mouse))
+			if chat.nContactId is not None and not self.backend.is_bot(chat.nContactId):
+				# Индикатор после имени, чтобы текст всех чатов начинался с одной колонки.
+				bOnline = self.backend.is_online(chat.nContactId)
+				fragments.append((("class:chat.online" if bOnline else "class:chat.offline"), " ●" if bOnline else " ○", on_mouse))
 			if nIndex < len(chats) - 1:
 				fragments.append(("", "\n"))
 		return fragments
@@ -565,6 +590,10 @@ class CTerminal:
 			if not self.bSending and self.attachmentDrafts.get(self.chatId):
 				self.attachmentDrafts[self.chatId].pop()
 				self.set_status("Последнее вложение убрано. F6: файл · Ctrl+V: буфер обмена")
+
+		@bindings.add("f8")
+		def toggle_online(event):
+			self.spawn(self.toggle_online())
 
 		@bindings.add("f2")
 		def show_images(event):
@@ -779,6 +808,10 @@ class CTerminal:
 			if nStart <= nIndex < nEnd:
 				self.open_pinned(chatId, nPinnedId)
 				return True
+		for nStart, nEnd, sUrl in self.shareRanges:
+			if nStart <= nIndex < nEnd:
+				self.spawn(self.open_link(sUrl))
+				return True
 		for nStart, nEnd, sUrl in self.linkRanges:
 			if nStart <= nIndex < nEnd:
 				self.spawn(self.open_link(sUrl))
@@ -817,6 +850,20 @@ class CTerminal:
 	async def react(self, chatId, messageId, sReaction):
 		await self.backend.react(chatId, messageId, sReaction)
 		self.set_status("Реакции обновлены")
+
+	async def toggle_online(self):
+		"""F8: показать/скрыть статус «в сети» (только личный аккаунт)."""
+		try:
+			await self.backend.set_online(not self.bOnlineStatus)
+		except NotImplementedError:
+			self.set_status("Статус «в сети» переключается только в личном аккаунте.")
+			return
+		except Exception:
+			logger.exception("Не удалось переключить статус «в сети»")
+			self.set_status("Не удалось переключить статус «в сети». Проверьте соединение.")
+			return
+		self.bOnlineStatus = not self.bOnlineStatus
+		self.set_status("Статус «в сети»: включён" if self.bOnlineStatus else "Статус «в сети»: выключен")
 
 	def click_history_image(self, nIndex):
 		for nStart, nEnd, image in self.imageRanges + self.thumbnailRanges:
@@ -892,6 +939,21 @@ class CTerminal:
 			revision = current
 			await asyncio.sleep(0.25)
 
+	async def watch_presence(self):
+		"""Периодический опрос присутствия контактов в фоне (не блокирует UI).
+
+		Основное обновление — push-события NOTIF_PRESENCE; опрос страхует
+		пропущенные события (например, после переподключения).
+		Первое срабатывание — сразу, чтобы список обновился без F5.
+		"""
+		while True:
+			userIds = [chat.nContactId for chat in self.chats.values()
+				if chat.nContactId is not None and not self.backend.is_bot(chat.nContactId)]
+			if userIds:
+				await self.backend.refresh_presence(userIds)
+				self.app.invalidate()
+			await asyncio.sleep(PRESENCE_POLL_SECONDS)
+
 	def set_status(self, sText):
 		self.sStatus = sText
 		self.app.invalidate()
@@ -923,6 +985,7 @@ class CTerminal:
 		self.fileRanges = layout.fileRanges
 		self.senderRanges = layout.senderRanges
 		self.linkRanges = layout.linkRanges
+		self.shareRanges = layout.shareRanges
 		self.reactionRanges = layout.reactionRanges
 		self.ownReactionRanges = layout.ownReactionRanges
 		self.replyLineRanges = layout.replyLineRanges
@@ -1002,6 +1065,12 @@ class CTerminal:
 			chats = await self.backend.list_chats()
 			self.chats.update({chat.id: chat for chat in chats})
 			self.set_status(f"Чатов: {len(self.chats)} · Выберите чат слева")
+			userIds = [chat.nContactId for chat in chats if chat.nContactId]
+			if userIds:
+				async def load_presence():
+					await self.backend.refresh_presence(userIds)
+					self.app.invalidate()
+				self.spawn(load_presence())
 		finally:
 			self.bRefreshing = False
 
@@ -1090,7 +1159,10 @@ class CTerminal:
 
 	async def run(self):
 		self.errorTask = asyncio.create_task(self.watch_errors(get_error_revision()))
+		self.presenceTask = asyncio.create_task(self.watch_presence())
 		try:
+			if hasattr(self.backend, "presenceCallback"):
+				self.backend.presenceCallback = lambda userId: self.app.invalidate()
 			if hasattr(self.backend, "set_connection_handler"):
 				self.backend.set_connection_handler(self.connection_changed)
 			await self.backend.connect(self.receive)
@@ -1104,6 +1176,13 @@ class CTerminal:
 				except asyncio.CancelledError:
 					pass
 				self.errorTask = None
+			if self.presenceTask:
+				self.presenceTask.cancel()
+				try:
+					await self.presenceTask
+				except asyncio.CancelledError:
+					pass
+				self.presenceTask = None
 			if self.errorTimer:
 				self.errorTimer.cancel()
 			self.hide_error()

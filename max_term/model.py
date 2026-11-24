@@ -12,6 +12,7 @@ def safe_text(value):
 class CChat:
 	id: int
 	title: str
+	nContactId: int | None = None
 
 
 @dataclass
@@ -50,6 +51,13 @@ class CReply:
 
 
 @dataclass
+class CSharePreview:
+	"""Превью ссылки (AttachmentType.SHARE): клик открывает url в браузере."""
+	url: str
+	title: str = ""
+
+
+@dataclass
 class CMessage:
 	id: str
 	chatId: int
@@ -64,6 +72,8 @@ class CMessage:
 	# Id закреплённых сообщений из CONTROL-вложений (event="pin"):
 	# в чате рисуются кликабельной строкой-ссылкой на закреплённое.
 	pins: list = field(default_factory=list)
+	# Превью ссылок (SHARE): рисуются подчёркнутыми кликабельными строками.
+	shares: list = field(default_factory=list)
 
 
 REACTIONS = ("❤️", "👍", "👎", "🤣")
@@ -100,6 +110,19 @@ class CBackendBase:
 
 	async def file_url(self, file):
 		raise NotImplementedError("Скачивание файлов доступно в режиме личного аккаунта и бота.")
+
+	async def set_online(self, bOnline):
+		raise NotImplementedError("Статус «в сети» переключается только в личном аккаунте.")
+
+	def is_online(self, userId):
+		return False
+
+	def is_bot(self, userId):
+		return False
+
+	async def refresh_presence(self, userIds):
+		"""Обновить кэш присутствия контактов (личный аккаунт)."""
+		pass
 
 
 def reaction_key(value):

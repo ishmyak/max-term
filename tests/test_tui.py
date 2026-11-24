@@ -1,11 +1,12 @@
 import asyncio
 import base64
+import os
 from pathlib import Path
 import tempfile
 from datetime import datetime
 from io import StringIO
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from prompt_toolkit.data_structures import Point, Size
 from prompt_toolkit.application.current import set_app
@@ -14,7 +15,7 @@ from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 
-from max_term.model import CDemoBackend, CBackendBase, CFileAttachment, CImage, CMessage, file_size_label, format_message, safe_text
+from max_term.model import CDemoBackend, CBackendBase, CFileAttachment, CImage, CMessage, CSharePreview, file_size_label, format_message, safe_text
 from max_term.tui import CTerminal
 from max_term.thumbnails import CThumbnailRenderer
 
@@ -190,6 +191,150 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.assertTrue(self.terminal.click_history(nStart + 1))
 		self.assertEqual(self.terminal.sStatus,
 			"Закреплённое сообщение не загружено. F4: загрузить больше сообщений.")
+
+	async def test_share_attachment_renders_clickable_link_and_opens_browser(self):
+		await self.terminal.open_chat(1)
+		share = CSharePreview("https://example.com/page", "Пример страницы")
+		await self.terminal.receive(CMessage("sh1", 1, "Иван", "", 1000, shares=[share]))
+		sText = self.terminal.history.text
+		self.assertIn("🔗 Пример страницы", sText)
+		self.assertNotIn("🔗 https://example.com/page", sText)
+		nStart, nEnd, sUrl = self.terminal.shareRanges[0]
+		self.assertEqual(sText[nStart:nEnd], "🔗 Пример страницы")
+		self.assertEqual(sUrl, "https://example.com/page")
+		self.terminal.spawn = MagicMock(side_effect=lambda coroutine: coroutine.close())
+		self.terminal.open_link = AsyncMock()
+		self.assertTrue(self.terminal.click_history(nStart + 2))
+		self.terminal.open_link.assert_called_once_with("https://example.com/page")
+
+	async def test_share_without_scheme_gets_https_and_url_fallback_text(self):
+		await self.terminal.open_chat(1)
+		await self.terminal.receive(CMessage("sh2", 1, "Иван", "", 1000,
+			shares=[CSharePreview("max.ru/docs", "")]))
+		sText = self.terminal.history.text
+		self.assertIn("🔗 max.ru/docs", sText)
+		nStart, nEnd, sUrl = self.terminal.shareRanges[0]
+		self.assertEqual(sUrl, "https://max.ru/docs")
+		self.assertEqual(sText[nStart:nEnd], "🔗 max.ru/docs")
+
+	async def test_footer_shows_only_f_keys_hints(self):
+		self.backend.chats[0].nContactId = 5
+		fragments = self.terminal.footer_fragments()
+		sText = "".join(fragment[1] for fragment in fragments)
+		self.assertIn("F2: вложения", sText)
+		self.assertIn("F8: статус", sText)
+		for sForbidden in ("Ctrl+V", "Ctrl+F", "Ctrl+Q", "Tab", "PgUp", "PgDn", "Alt+R", "↑↓"):
+			self.assertNotIn(sForbidden, sText)
+		self.assertNotIn("●", sText)
+
+	async def test_footer_shows_green_dot_when_online_status_enabled(self):
+		self.terminal.bOnlineStatus = True
+		fragments = self.terminal.footer_fragments()
+		sText = "".join(fragment[1] for fragment in fragments)
+		self.assertIn("● Онлайн", sText)
+		styles = [fragment[0] for fragment in fragments]
+		self.assertIn("class:footer.online", styles)
+		self.terminal.bOnlineStatus = False
+		fragments = self.terminal.footer_fragments()
+		self.assertNotIn("●", "".join(fragment[1] for fragment in fragments))
+
+	async def test_f8_toggle_online_status_in_personal_mode(self):
+		self.terminal.backend.set_online = AsyncMock()
+		await self.terminal.toggle_online()
+		self.terminal.backend.set_online.assert_awaited_once_with(True)
+		self.assertTrue(self.terminal.bOnlineStatus)
+		self.assertIn("включён", self.terminal.sStatus)
+		await self.terminal.toggle_online()
+		self.terminal.backend.set_online.assert_awaited_with(False)
+		self.assertFalse(self.terminal.bOnlineStatus)
+		self.assertIn("выключен", self.terminal.sStatus)
+
+	async def test_f8_toggle_online_unavailable_in_demo_mode(self):
+		await self.terminal.toggle_online()
+		self.assertFalse(self.terminal.bOnlineStatus)
+		self.assertEqual(self.terminal.sStatus, "Статус «в сети» переключается только в личном аккаунте.")
+
+	async def test_online_status_starts_from_env_and_survives_creation(self):
+		with patch.dict(os.environ, {"MAX_TERM_ONLINE": "1"}):
+			terminal = CTerminal(CDemoBackend(), "test", input=DummyInput(), output=DummyOutput())
+			self.assertTrue(terminal.bOnlineStatus)
+		terminal = CTerminal(CDemoBackend(), "test", input=DummyInput(), output=DummyOutput())
+		self.assertFalse(terminal.bOnlineStatus)
+
+	async def test_chat_fragments_show_online_dot_for_contact_dialogs(self):
+		self.backend.chats[0].nContactId = 5
+		self.backend.chats[1].nContactId = 9
+		self.backend.is_online = lambda userId: userId == 5
+		fragments = self.terminal.chat_fragments()
+		sText = "".join(fragment[1] for fragment in fragments)
+		self.assertIn("Избранное (демо) ●", sText)
+		self.assertIn("Команда MAX Term (демо) ○", sText)
+		styles = [fragment[0] for fragment in fragments]
+		self.assertIn("class:chat.online", styles)
+		self.assertIn("class:chat.offline", styles)
+
+	async def test_chat_fragments_align_titles_at_same_column(self):
+		self.backend.chats[1].nContactId = 9
+		self.backend.is_online = lambda userId: False
+		fragments = self.terminal.chat_fragments()
+		names = [fragment[1] for fragment in fragments if "тест" in fragment[1].lower().replace("демо", "тест")]
+		sText = "".join(fragment[1] for fragment in fragments)
+		# Имя первого (без точки) и второго (с точкой) чатов начинаются одинаково: "  " + название.
+		lines = sText.split("\n")
+		self.assertEqual(len(lines), 2)
+		self.assertTrue(lines[0].startswith("  Избранное (демо)"))
+		self.assertTrue(lines[1].startswith("  Команда MAX Term (демо)"))
+
+	async def test_chat_fragments_hide_dot_for_bot_contacts(self):
+		self.backend.chats[0].nContactId = 5
+		self.backend.is_bot = lambda userId: userId == 5
+		self.backend.is_online = lambda userId: True
+		fragments = self.terminal.chat_fragments()
+		sText = "".join(fragment[1] for fragment in fragments)
+		self.assertNotIn("●", sText)
+		self.assertNotIn("○", sText)
+
+	async def test_chat_fragments_hide_dot_for_chats_without_contact(self):
+		fragments = self.terminal.chat_fragments()
+		sText = "".join(fragment[1] for fragment in fragments)
+		self.assertNotIn("●", sText)
+		self.assertNotIn("○", sText)
+
+	async def test_chat_fragments_dot_click_opens_chat(self):
+		self.backend.chats[0].nContactId = 5
+		self.backend.is_online = lambda userId: True
+		fragments = self.terminal.chat_fragments()
+		sDot = next(fragment for fragment in fragments if fragment[1] == " ●")
+		sDot[2](MouseEvent(position=Point(0, 0), event_type=MouseEventType.MOUSE_UP, button=MouseButton.LEFT, modifiers=frozenset()))
+		self.assertEqual(self.terminal.nHighlighted, 0)
+
+	async def test_watch_presence_polls_contacts_periodically(self):
+		self.backend.chats[0].nContactId = 5
+		await self.backend.refresh_presence([5])
+		self.backend.refresh_presence = AsyncMock()
+		self.terminal.app.invalidate = MagicMock()
+		# Один проход цикла: сразу опрос + сон; отменяем во сне.
+		task = asyncio.create_task(self.terminal.watch_presence())
+		await asyncio.sleep(0.05)
+		task.cancel()
+		try:
+			await task
+		except asyncio.CancelledError:
+			pass
+		self.backend.refresh_presence.assert_awaited_once_with([5])
+		self.terminal.app.invalidate.assert_called_once()
+
+	async def test_watch_presence_skips_when_no_contacts(self):
+		self.backend.refresh_presence = AsyncMock()
+		self.terminal.app.invalidate = MagicMock()
+		task = asyncio.create_task(self.terminal.watch_presence())
+		await asyncio.sleep(0.05)
+		task.cancel()
+		try:
+			await task
+		except asyncio.CancelledError:
+			pass
+		self.backend.refresh_presence.assert_not_awaited()
 
 	def test_backend_contract_optional_features_raise_not_implemented(self):
 		demo = CDemoBackend()

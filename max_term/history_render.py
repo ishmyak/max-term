@@ -31,6 +31,7 @@ class CHistoryLayout:
 	replyLineRanges: list = field(default_factory=list)
 	replyButtonRanges: list = field(default_factory=list)
 	pinnedRanges: list = field(default_factory=list)
+	shareRanges: list = field(default_factory=list)
 
 
 def build_history(messages, column_width, bThumbnails, bLoading=False, nThumbnailWidth=0, reactionSelector=None):
@@ -114,6 +115,16 @@ def build_history(messages, column_width, bThumbnails, bLoading=False, nThumbnai
 			lines.append(sPinned)
 			layout.pinnedRanges.append((nOffset, nOffset + len(sPinned), message.chatId, message.id, nPinnedId))
 			nOffset += len(sPinned) + 1
+		for share in message.shares:
+			# Превью ссылки (SHARE): подчёркнутая кликабельная строка,
+			# клик открывает url в браузере (open_link). Без схемы — https.
+			if not share.url:
+				continue
+			sUrl = share.url if re.match(r"^https?://", share.url) else "https://" + share.url
+			sShare = "🔗 " + single_line(share.title or share.url)
+			lines.append(sShare)
+			layout.shareRanges.append((nOffset, nOffset + len(sShare), sUrl))
+			nOffset += len(sShare) + 1
 		if bThumbnails:
 			rows = []
 			row = []
