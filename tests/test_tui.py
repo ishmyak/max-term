@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import os
+from types import SimpleNamespace
 from pathlib import Path
 import tempfile
 from datetime import datetime
@@ -16,7 +17,7 @@ from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 
 from max_term.model import CDemoBackend, CBackendBase, CFileAttachment, CImage, CMessage, CSharePreview, file_size_label, format_message, safe_text
-from max_term.tui import CTerminal
+from max_term.tui import CTerminal, FOOTER_ITEMS, SCRIPT_PICKER_MAX_WIDTH, SCRIPT_PICKER_MIN_WIDTH, SCRIPT_PICKER_PADDING, SCRIPT_PICKER_HINT, SCRIPT_PICKER_HEIGHT
 from max_term.thumbnails import CThumbnailRenderer
 
 
@@ -146,6 +147,52 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.assertIn("Файл сохранён", self.terminal.sStatus)
 		self.assertIn("отчёт.pdf", self.terminal.sStatus)
 
+	async def test_image_viewer_navigates_media_with_left_right_exit_codes(self):
+		await self.terminal.open_chat(1)
+		first = CImage("https://cdn.example/first.png")
+		second = CImage("https://cdn.example/second.png")
+		third = CImage("https://cdn.example/third.png")
+		await self.terminal.receive(CMessage("photos", 1, "Иван", "Серия", 1000, [first, second, third]))
+		# Клик по первой картинке: список медиа чата собирается автоматически,
+		# вправо (код 2 оверлея) переключает на вторую, затем закрытие (0).
+		self.terminal.imageViewer = MagicMock()
+		self.terminal.imageViewer.open = AsyncMock(side_effect=[2, 0])
+		await self.terminal.open_image(first)
+		self.assertEqual([call.args[0] for call in self.terminal.imageViewer.open.call_args_list], [first, second])
+		self.assertEqual(self.terminal.nImageIndex, 1)
+		self.assertIn("листать", self.terminal.sStatus)
+
+	async def test_image_viewer_left_at_first_media_stays_put_and_other_keys_close(self):
+		await self.terminal.open_chat(1)
+		image = CImage("https://cdn.example/only.png")
+		await self.terminal.receive(CMessage("photo", 1, "Иван", "Одна", 1000, [image]))
+		self.terminal.imageViewer = MagicMock()
+		self.terminal.imageViewer.open = AsyncMock(side_effect=[1, 0])
+		await self.terminal.open_image(image)
+		# Влево на первой картинке некуда — оверлей переоткрыт не был.
+		self.assertEqual(self.terminal.imageViewer.open.await_count, 1)
+		self.assertEqual(self.terminal.nImageIndex, 0)
+
+	async def test_image_open_in_another_chat_rebuilds_media_list(self):
+		await self.terminal.open_chat(1)
+		first = CImage("https://cdn.example/a.png")
+		await self.terminal.receive(CMessage("one", 1, "Иван", "Один", 1000, [first]))
+		self.terminal.show_image_picker()
+		self.terminal.imageViewer = MagicMock()
+		self.terminal.imageViewer.open = AsyncMock(return_value=0)
+		await self.terminal.open_image()
+		self.assertEqual(self.terminal.imageChoicesChatId, 1)
+		# Переход в другой чат и клик по его картинке: список пересобран,
+		# листание идёт по медиа нового чата.
+		await self.terminal.open_chat(2)
+		other = CImage("https://cdn.example/b.png")
+		await self.terminal.receive(CMessage("two", 2, "Пётр", "Два", 2000, [other]))
+		self.terminal.imageViewer = MagicMock()
+		self.terminal.imageViewer.open = AsyncMock(return_value=0)
+		await self.terminal.open_image(other)
+		self.assertEqual(self.terminal.imageChoicesChatId, 2)
+		self.assertEqual([call.args[0] for call in self.terminal.imageViewer.open.call_args_list], [other])
+
 	async def test_image_and_file_markers_share_message_click_ranges(self):
 		await self.terminal.open_chat(1)
 		image = CImage("https://cdn.example/x.png")
@@ -223,9 +270,79 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		sText = "".join(fragment[1] for fragment in fragments)
 		self.assertIn("F2: вложения", sText)
 		self.assertIn("F8: статус", sText)
+		self.assertIn("F9: скрипты", sText)
 		for sForbidden in ("Ctrl+V", "Ctrl+F", "Ctrl+Q", "Tab", "PgUp", "PgDn", "Alt+R", "↑↓"):
 			self.assertNotIn(sForbidden, sText)
 		self.assertNotIn("●", sText)
+
+	async def test_footer_buttons_have_own_fill_and_transparent_gaps(self):
+		fragments = self.terminal.footer_fragments()
+		# Панель без заливки: сам фрагмент-подложка прозрачен, кнопки — со своей заливкой.
+		styles = [fragment[0] for fragment in fragments]
+		self.assertIn("class:footer.key", styles)
+		self.assertEqual(fragments[0], ("", " "))
+		# Между кнопками только прозрачные пробелы, разделитель «·» убран.
+		sText = "".join(fragment[1] for fragment in fragments)
+		self.assertNotIn("·", sText)
+		self.assertIn("  ", sText)
+		# Пробелы-поля входят в заливку кнопки.
+		oButton = next(fragment for fragment in fragments if fragment[0] == "class:footer.key")
+		self.assertEqual(oButton[1], " F2: вложения ")
+		self.assertEqual(len(oButton), 3)
+		# Каждая кнопка кликабельна и отделена прозрачным отступом.
+		nButtons = sum(1 for fragment in fragments if len(fragment) > 2)
+		self.assertEqual(nButtons, len(FOOTER_ITEMS))
+		for nIndex, fragment in enumerate(fragments):
+			if len(fragment) > 2 and nIndex + 1 < len(fragments):
+				self.assertEqual(fragments[nIndex + 1], ("", "  "))
+
+	async def test_status_and_footer_panels_are_transparent(self):
+		oStyle = self.terminal.app.style
+		# Информационная строка над кнопками прозрачна (без заливки).
+		self.assertIn(oStyle.get_attrs_for_style_str("class:status").bgcolor, ("", None))
+		# Панель футера прозрачна, заливка только у кнопок и кружка онлайна.
+		self.assertIn(oStyle.get_attrs_for_style_str("class:footer").bgcolor, ("", None))
+		self.assertNotIn(oStyle.get_attrs_for_style_str("class:footer.key").bgcolor, ("", None))
+		self.assertNotIn(oStyle.get_attrs_for_style_str("class:footer.online").bgcolor, ("", None))
+
+	async def test_composer_grows_with_text_up_to_half_window_and_back(self):
+		oWindow = self.terminal.composer.window
+		nHalf = self.terminal.app.output.get_size().rows // 2
+		# Пустое поле — минимум (две строки), не растягивается.
+		oDim = oWindow.preferred_height(100, 24)
+		self.assertEqual(oDim.min, 2)
+		self.assertEqual(oDim.preferred, 2)
+		self.assertEqual(oDim.max, 2)
+		# Рост по мере набора: preferred следует за числом строк контента.
+		self.terminal.composer.buffer.text = "первая\nвторая\nтретья"
+		oDim = oWindow.preferred_height(100, 24)
+		self.assertEqual(oDim.preferred, 3)
+		self.assertEqual(oDim.max, 3)
+		# Лимит роста — половина окна: длинный текст упирается в nHalf.
+		self.terminal.composer.buffer.text = "\n".join("строка %d" % n for n in range(20))
+		oDim = oWindow.preferred_height(100, 24)
+		self.assertEqual(oDim.preferred, nHalf)
+		self.assertEqual(oDim.max, nHalf)
+		# После отправки буфер очищается (send_message вызывает buffer.reset) —
+		# высота сжимается обратно к минимуму.
+		self.terminal.composer.buffer.reset()
+		oDim = oWindow.preferred_height(100, 24)
+		self.assertEqual(oDim.preferred, 2)
+		self.assertEqual(oDim.max, 2)
+
+	async def test_composer_height_limit_follows_terminal_resize(self):
+		oWindow = self.terminal.composer.window
+		self.terminal.composer.buffer.text = "\n".join("строка %d" % n for n in range(30))
+		with patch("prompt_toolkit.output.DummyOutput.get_size",
+				return_value=Size(columns=100, rows=50)):
+			oDim = oWindow.preferred_height(100, 50)
+			self.assertEqual(oDim.preferred, 25)
+			self.assertEqual(oDim.max, 25)
+		with patch("prompt_toolkit.output.DummyOutput.get_size",
+				return_value=Size(columns=100, rows=3)):
+			oDim = oWindow.preferred_height(100, 3)
+			self.assertEqual(oDim.preferred, 2)
+			self.assertEqual(oDim.max, 2)
 
 	async def test_footer_shows_green_dot_when_online_status_enabled(self):
 		self.terminal.bOnlineStatus = True
@@ -237,6 +354,291 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.terminal.bOnlineStatus = False
 		fragments = self.terminal.footer_fragments()
 		self.assertNotIn("●", "".join(fragment[1] for fragment in fragments))
+
+	async def test_script_picker_lists_sh_scripts_without_path_and_ext(self):
+		with tempfile.TemporaryDirectory() as sTmp, patch("max_term.tui.SCRIPTS_DIR", Path(sTmp)) as pDir:
+			(Path(sTmp) / "deploy.sh").write_text("#!/bin/sh\necho deploy\n")
+			(Path(sTmp) / "hello.sh").write_text("#!/bin/sh\necho hello\n")
+			(Path(sTmp) / "note.txt").write_text("не скрипт")
+			(Path(sTmp) / ".hidden.sh").write_text("#!/bin/sh\necho скрыт\n")
+			self.terminal.show_script_picker()
+			self.assertTrue(self.terminal.bScriptPickerOpen)
+			self.assertEqual(self.terminal.scriptNames, ["deploy", "hello"])
+			self.assertEqual(self.terminal.nScriptIndex, 1)
+			fragments = self.terminal.script_fragments()
+			sText = "".join(fragment[1] for fragment in fragments)
+			self.assertIn("deploy", sText)
+			self.assertNotIn(".sh", sText)
+			self.assertNotIn(".hidden", sText)
+			self.terminal.close_script_picker()
+			self.assertFalse(self.terminal.bScriptPickerOpen)
+
+	async def test_script_picker_lays_names_in_two_columns_and_clicks_cells(self):
+		with tempfile.TemporaryDirectory() as sTmp, patch("max_term.tui.SCRIPTS_DIR", Path(sTmp)):
+			for sName in "abcdefg":
+				(Path(sTmp) / f"{sName}.sh").write_text("#!/bin/sh\n")
+			self.terminal.show_script_picker()
+			self.assertEqual(self.terminal.scriptNames, list("abcdefg"))
+			fragments = self.terminal.script_fragments()
+			# Семь скриптов в две колонки по рядам: a b / c d / e f / g —
+			# колонки выравнены по своей ширине, между ними зазор 3 пробела.
+			sText = "".join(fragment[1] for fragment in fragments)
+			self.assertEqual(sText, "a   b\nc   d\ne   f\ng")
+			cells = [fragment for fragment in fragments if len(fragment) > 2]
+			self.assertEqual(len(cells), 7)
+			# Клик по ячейке второй колонки выбирает и запускает свой скрипт.
+			self.terminal.run_script = AsyncMock()
+			self.terminal.spawn = MagicMock(side_effect=lambda coroutine: coroutine.close())
+			cells[1][2](MagicMock(event_type=MouseEventType.MOUSE_UP))
+			self.terminal.run_script.assert_called_once_with("b")
+			# Подсветка следует за выбранным индексом.
+			self.assertEqual(self.terminal.nScriptIndex, 1)
+			styles = {fragment[1].strip(): fragment[0]
+				for fragment in self.terminal.script_fragments() if len(fragment) > 2}
+			self.assertEqual(styles["b"], "class:chat.highlight")
+			self.terminal.close_script_picker()
+
+	async def test_script_picker_grid_navigation_moves_by_rows_and_columns(self):
+		self.terminal.scriptNames = ["a", "b", "c", "d", "e"]
+		handlers = {getattr(binding.handler, "__name__", ""): binding.handler
+			for binding in self.terminal.app.key_bindings.bindings}
+		event = MagicMock()
+		self.terminal.nScriptIndex = 0
+		# ↓ идёт по рядам в своей колонке и упирается в край списка.
+		handlers["next_script"](event)
+		self.assertEqual(self.terminal.nScriptIndex, 2)
+		handlers["next_script"](event)
+		self.assertEqual(self.terminal.nScriptIndex, 4)
+		handlers["next_script"](event)
+		self.assertEqual(self.terminal.nScriptIndex, 4)
+		# ↑ возвращается и не уходит за ноль.
+		handlers["previous_script"](event)
+		self.assertEqual(self.terminal.nScriptIndex, 2)
+		handlers["previous_script"](event)
+		self.assertEqual(self.terminal.nScriptIndex, 0)
+		handlers["previous_script"](event)
+		self.assertEqual(self.terminal.nScriptIndex, 0)
+		# →← переключают колонку в пределах ряда.
+		handlers["next_script_column"](event)
+		self.assertEqual(self.terminal.nScriptIndex, 1)
+		handlers["next_script_column"](event)
+		self.assertEqual(self.terminal.nScriptIndex, 1)
+		handlers["previous_script_column"](event)
+		self.assertEqual(self.terminal.nScriptIndex, 0)
+		handlers["previous_script_column"](event)
+		self.assertEqual(self.terminal.nScriptIndex, 0)
+		# Вниз из второй колонки тоже идёт по рядам, влево из первой некуда.
+		handlers["next_script"](event)
+		self.assertEqual(self.terminal.nScriptIndex, 2)
+		handlers["previous_script_column"](event)
+		self.assertEqual(self.terminal.nScriptIndex, 2)
+		handlers["next_script_column"](event)
+		self.assertEqual(self.terminal.nScriptIndex, 3)
+		handlers["next_script"](event)
+		self.assertEqual(self.terminal.nScriptIndex, 3)
+		handlers["previous_script"](event)
+		self.assertEqual(self.terminal.nScriptIndex, 1)
+
+	async def test_script_picker_cursor_and_height_follow_grid(self):
+		self.terminal.scriptNames = ["a", "b", "c", "d"]
+		for nIndex, sPoint in ((0, "0,0"), (1, "1,0"), (2, "0,1"), (3, "1,1")):
+			self.terminal.nScriptIndex = nIndex
+			position = self.terminal.scriptControl.get_cursor_position()
+			self.assertEqual(f"{position.x},{position.y}", sPoint)
+		for nNames, nExpected in ((0, 3), (1, 4), (5, 6), (10, 8), (20, 8)):
+			self.terminal.scriptNames = [str(nNumber) for nNumber in range(nNames)]
+			self.assertEqual(self.terminal.script_picker_height(), nExpected)
+
+	async def test_script_picker_width_counts_both_columns(self):
+		# Две колонки по 25 символов + зазор: ширина упирается в лимит.
+		self.terminal.scriptNames = ["x" * 25, "x" * 25, "y" * 25, "y" * 25]
+		self.assertEqual(self.terminal.script_picker_width(), SCRIPT_PICKER_MAX_WIDTH)
+		# Один скрипт той же длины — одна колонка, ширина упирается
+		# в подсказку (она длиннее имени), но не в лимит двух колонок.
+		self.terminal.scriptNames = ["x" * 25]
+		nSingle = self.terminal.script_picker_width()
+		self.assertEqual(nSingle, min(SCRIPT_PICKER_MAX_WIDTH, len(SCRIPT_PICKER_HINT) + SCRIPT_PICKER_PADDING))
+		self.assertLess(nSingle, SCRIPT_PICKER_MAX_WIDTH)
+
+	async def test_script_picker_reports_missing_dir_and_empty_dir(self):
+		with tempfile.TemporaryDirectory() as sTmp, patch("max_term.tui.SCRIPTS_DIR", Path(sTmp) / "scripts"):
+			self.terminal.show_script_picker()
+			self.assertFalse(self.terminal.bScriptPickerOpen)
+			self.assertIn("не найден", self.terminal.sStatus)
+		with tempfile.TemporaryDirectory() as sTmp, patch("max_term.tui.SCRIPTS_DIR", Path(sTmp)):
+			self.terminal.show_script_picker()
+			self.assertFalse(self.terminal.bScriptPickerOpen)
+			self.assertIn("нет .sh скриптов", self.terminal.sStatus)
+
+	async def test_run_script_inserts_output_into_composer(self):
+		await self.terminal.open_chat(1)
+		with tempfile.TemporaryDirectory() as sTmp, patch("max_term.tui.SCRIPTS_DIR", Path(sTmp)):
+			pScript = Path(sTmp) / "hello.sh"
+			pScript.write_text("#!/bin/sh\necho 'Привет, мир'\n")
+			pScript.chmod(0o755)
+			await self.terminal.run_script("hello")
+			self.assertEqual(self.terminal.composer.text, "Привет, мир")
+			self.assertIn("вставлен в сообщение", self.terminal.sStatus)
+			# Повторный запуск добавляет результат с новой строки, не перетирая.
+			await self.terminal.run_script("hello")
+			self.assertEqual(self.terminal.composer.text, "Привет, мир\nПривет, мир")
+
+	async def test_run_script_error_exit_code_does_not_touch_composer(self):
+		await self.terminal.open_chat(1)
+		self.terminal.composer.text = "черновик"
+		with tempfile.TemporaryDirectory() as sTmp, patch("max_term.tui.SCRIPTS_DIR", Path(sTmp)):
+			pScript = Path(sTmp) / "fail.sh"
+			pScript.write_text("#!/bin/sh\necho 'плохо' >&2\nexit 3\n")
+			pScript.chmod(0o755)
+			await self.terminal.run_script("fail")
+			self.assertEqual(self.terminal.composer.text, "черновик")
+			self.assertIn("кодом 3", self.terminal.sStatus)
+
+	async def test_script_picker_width_follows_content_with_limits(self):
+		# Короткие имена: ширина упирается в подсказку + запас, не в терминал.
+		self.terminal.scriptNames = ["deploy", "hello"]
+		nWidth = self.terminal.script_picker_width()
+		self.assertLess(nWidth, 60)
+		self.assertGreaterEqual(nWidth, SCRIPT_PICKER_MIN_WIDTH)
+		# Самое длинное имя растягивает меню…
+		self.terminal.scriptNames = ["x" * 45, "deploy"]
+		self.assertGreater(self.terminal.script_picker_width(), nWidth)
+		# …но не дальше верхней границы.
+		self.terminal.scriptNames = ["y" * 200]
+		self.assertEqual(self.terminal.script_picker_width(), SCRIPT_PICKER_MAX_WIDTH)
+		# Пустой список не ломает расчёт (страховка).
+		self.terminal.scriptNames = []
+		self.assertGreaterEqual(self.terminal.script_picker_width(), SCRIPT_PICKER_MIN_WIDTH)
+
+	async def test_script_picker_aligns_above_composer_and_follows_render_info(self):
+		oWindow = self.terminal.composer.window
+		oWindow.render_info = SimpleNamespace(xpos=20, ypos=24)
+		self.terminal.scriptNames = ["deploy"]
+		self.terminal.scriptFloat.left = 2
+		self.terminal.scriptFloat.top = 6
+		self.terminal.script_picker_width()
+		self.assertEqual(self.terminal.scriptFloat.top, 24 - self.terminal.script_picker_height() - 1)
+		self.assertEqual(self.terminal.scriptFloat.left, 20)
+		# Поле ввода двигается (раскладка/ресайз) — меню следует за ним.
+		oWindow.render_info = SimpleNamespace(xpos=12, ypos=30)
+		self.terminal.script_picker_width()
+		self.assertEqual(self.terminal.scriptFloat.top, 30 - self.terminal.script_picker_height() - 1)
+		self.assertEqual(self.terminal.scriptFloat.left, 12)
+		# Без данных рендера (первая отрисовка) позиция не ломается.
+		oWindow.render_info = None
+		self.terminal.scriptFloat.left = 2
+		self.terminal.scriptFloat.top = 6
+		self.terminal.script_picker_width()
+		self.assertEqual(self.terminal.scriptFloat.left, 2)
+		self.assertEqual(self.terminal.scriptFloat.top, 6)
+
+	async def test_script_picker_clamps_position_at_screen_edges(self):
+		oWindow = self.terminal.composer.window
+		# Поле ввода у самого верха: меню не уходит за экран.
+		oWindow.render_info = SimpleNamespace(xpos=5, ypos=3)
+		self.terminal.scriptNames = ["deploy"]
+		self.terminal.script_picker_width()
+		self.assertEqual(self.terminal.scriptFloat.top, 1)
+		self.assertEqual(self.terminal.scriptFloat.left, 5)
+		# Поле ввода у правого края (терминал 80 колонок): меню не обрезается.
+		oWindow.render_info = SimpleNamespace(xpos=70, ypos=24)
+		self.terminal.script_picker_width()
+		self.assertEqual(self.terminal.scriptFloat.left, 80 - SCRIPT_PICKER_MAX_WIDTH - 1)
+
+	async def test_footer_items_are_clickable_with_mouse(self):
+		fragments = self.terminal.footer_fragments()
+		handlers = {fragment[1].strip(): fragment[2] for fragment in fragments if len(fragment) > 2}
+		for sLabel in ("F2: вложения", "F3: панели", "F6: файл", "F4: 100 сообщений",
+				"F5: обновить", "F8: статус", "F9: скрипты"):
+			self.assertIn(sLabel, handlers, sLabel)
+		self.terminal.spawn = MagicMock(side_effect=lambda coroutine: coroutine.close())
+		self.terminal.show_image_picker = MagicMock()
+		self.terminal.toggle_layout_mode = MagicMock()
+		self.terminal.show_file_picker = MagicMock()
+		self.terminal.show_script_picker = MagicMock()
+		self.terminal.refresh_chats = AsyncMock()
+		self.terminal.toggle_online = AsyncMock()
+		self.terminal.open_chat = AsyncMock()
+		self.terminal.chatId = 1
+
+		def click(sLabel):
+			handlers[sLabel](MouseEvent(position=Point(0, 0), event_type=MouseEventType.MOUSE_UP,
+				button=MouseButton.LEFT, modifiers=frozenset()))
+
+		click("F2: вложения")
+		self.terminal.show_image_picker.assert_called_once()
+		click("F3: панели")
+		self.terminal.toggle_layout_mode.assert_called_once()
+		click("F6: файл")
+		self.terminal.show_file_picker.assert_called_once()
+		click("F9: скрипты")
+		self.terminal.show_script_picker.assert_called_once()
+		click("F5: обновить")
+		self.terminal.refresh_chats.assert_called_once()
+		click("F8: статус")
+		self.terminal.toggle_online.assert_called_once()
+		click("F4: 100 сообщений")
+		self.terminal.open_chat.assert_called_once_with(1, 100)
+
+	async def test_footer_click_ignores_press_and_move_waiting_for_release(self):
+		fragments = self.terminal.footer_fragments()
+		oHandler = next(fragment[2] for fragment in fragments if len(fragment) > 2 and fragment[1].strip() == "F2: вложения")
+		self.terminal.show_image_picker = MagicMock()
+		oPress = MouseEvent(position=Point(0, 0), event_type=MouseEventType.MOUSE_DOWN,
+			button=MouseButton.LEFT, modifiers=frozenset())
+		oMove = MouseEvent(position=Point(0, 0), event_type=MouseEventType.MOUSE_MOVE,
+			button=MouseButton.LEFT, modifiers=frozenset())
+		oHandler(oPress)
+		oHandler(oMove)
+		self.terminal.show_image_picker.assert_not_called()
+
+	async def test_footer_online_dot_toggles_status_by_mouse(self):
+		self.terminal.bOnlineStatus = True
+		fragments = self.terminal.footer_fragments()
+		oDot = next((fragment for fragment in fragments if "Онлайн" in fragment[1]), None)
+		self.assertIsNotNone(oDot)
+		self.assertEqual(oDot[0], "class:footer.online")
+		self.terminal.spawn = MagicMock(side_effect=lambda coroutine: coroutine.close())
+		self.terminal.toggle_online = AsyncMock()
+		oDot[2](MouseEvent(position=Point(0, 0), event_type=MouseEventType.MOUSE_UP,
+			button=MouseButton.LEFT, modifiers=frozenset()))
+		self.terminal.toggle_online.assert_called_once()
+
+	async def test_clear_button_visible_only_when_composer_has_text(self):
+		oCond = self.terminal.clearFloat.content
+		self.assertFalse(oCond.filter())
+		self.terminal.composer.text = "черновик сообщения"
+		self.assertTrue(oCond.filter())
+		self.terminal.composer.buffer.reset()
+		self.assertFalse(oCond.filter())
+
+	async def test_clear_button_click_resets_composer_text(self):
+		self.terminal.composer.text = "много текста для очистки"
+		oHandler = self.terminal.clear_button_fragments()[0][2]
+		oHandler(MouseEvent(position=Point(0, 0), event_type=MouseEventType.MOUSE_UP,
+			button=MouseButton.LEFT, modifiers=frozenset()))
+		self.assertEqual(self.terminal.composer.text, "")
+		# Нажатие без отпускания не очищает поле.
+		self.terminal.composer.text = "снова текст"
+		oHandler(MouseEvent(position=Point(0, 0), event_type=MouseEventType.MOUSE_DOWN,
+			button=MouseButton.LEFT, modifiers=frozenset()))
+		self.assertEqual(self.terminal.composer.text, "снова текст")
+
+	async def test_clear_button_positioned_at_composer_top_right(self):
+		oWindow = self.terminal.composer.window
+		oWindow.render_info = SimpleNamespace(xpos=30, ypos=20, window_width=40)
+		self.terminal.clearFloat.left = 0
+		self.terminal.clearFloat.top = 0
+		self.assertEqual(self.terminal.clear_button_width(), 3)
+		self.assertEqual(self.terminal.clearFloat.top, 20)
+		self.assertEqual(self.terminal.clearFloat.left, 30 + 40 - 4)
+		# Без данных рендера позиция не ломается.
+		oWindow.render_info = None
+		self.terminal.clearFloat.left = 0
+		self.terminal.clearFloat.top = 0
+		self.terminal.clear_button_width()
+		self.assertEqual(self.terminal.clearFloat.left, 0)
+		self.assertEqual(self.terminal.clearFloat.top, 0)
 
 	async def test_f8_toggle_online_status_in_personal_mode(self):
 		self.terminal.backend.set_online = AsyncMock()
@@ -362,14 +764,14 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.terminal.spawn = MagicMock(side_effect=lambda coroutine: coroutine.close())
 		self.assertEqual(len(self.terminal.thumbnailRanges), 4)
 		for nStart, nEnd, image in self.terminal.thumbnailRanges:
-			self.assertEqual(self.terminal.history.text[nStart:nEnd], " " * 16)
-			self.assertEqual(self.terminal.history.document.translate_index_to_position(nStart)[1], 6 if image is first else 23)
+			self.assertEqual(self.terminal.history.text[nStart:nEnd], " " * 19)
+			self.assertEqual(self.terminal.history.document.translate_index_to_position(nStart)[1], 6 if image is first else 26)
 			for nIndex in (nStart + 3, nEnd - 1):
 				self.assertTrue(self.terminal.click_history_image(nIndex))
 				self.terminal.open_image.assert_called_with(image)
 		positions = [self.terminal.history.document.translate_index_to_position(nStart) for nStart, _ in self.terminal.thumbnailRows]
 		self.assertEqual(positions[0][0], positions[1][0])
-		self.assertEqual(positions[1][1] - positions[0][1], 17)
+		self.assertEqual(positions[1][1] - positions[0][1], 20)
 		self.terminal.nThumbnailWidth = 30
 		self.terminal.render_history()
 		positions = [self.terminal.history.document.translate_index_to_position(nStart) for nStart, _ in self.terminal.thumbnailRows]
@@ -843,6 +1245,38 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 					self.assertEqual("Готово · Enter" in screen_text(), bVisible)
 					self.assertEqual(terminal.composer.text, "Черновик")
 					self.assertTrue(terminal.app.layout.has_focus(terminal.composer))
+			finally:
+				input.send_text("\x11")
+				await asyncio.wait_for(task, 2)
+
+	async def test_clear_button_appears_while_typing_and_hides_after_clear(self):
+		with create_pipe_input() as input:
+			terminal = CTerminal(CDemoBackend(), "test", input=input, output=CScreenOutput())
+			task = asyncio.create_task(terminal.run())
+			async def wait_until(predicate):
+				for nAttempt in range(150):
+					if predicate():
+						return
+					await asyncio.sleep(0.01)
+				self.fail("ожидание не сбылось")
+			def screen_text():
+				screen = terminal.app.renderer._last_screen
+				return "\n".join("".join(row[nX].char for nX in range(100)) for _, row in sorted(screen.data_buffer.items()))
+			try:
+				await wait_until(lambda: 1 in terminal.ready and terminal.history.window.render_info is not None)
+				self.assertNotIn("[X]", screen_text())
+				input.send_text("привет")
+				await wait_until(lambda: "[X]" in screen_text())
+				# Кнопка в правом верхнем углу поля ввода.
+				self.assertEqual(terminal.composer.text, "привет")
+				self.assertTrue(terminal.clearFloat.top > 0)
+				# Клик мышью по [X] (VT100-протокол: нажатие+отпускание левой кнопки)
+				# очищает поле — кнопка исчезает.
+				nX = terminal.clearFloat.left + 1
+				nY = terminal.clearFloat.top + 1
+				input.send_bytes(b"\x1b[M" + bytes([32 + 0, 32 + nX, 32 + nY]))
+				input.send_bytes(b"\x1b[M" + bytes([32 + 3, 32 + nX, 32 + nY]))
+				await wait_until(lambda: terminal.composer.text == "" and "[X]" not in screen_text())
 			finally:
 				input.send_text("\x11")
 				await asyncio.wait_for(task, 2)

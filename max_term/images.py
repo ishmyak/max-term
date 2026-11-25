@@ -306,25 +306,49 @@ class CImageViewer:
 			raise ValueError("Файл изображения не найден.")
 		if not shutil.which("kitten"):
 			raise RuntimeError("Не найден kitten. Просмотр картинок требует терминал kitty.")
-		args = ["kitten", "@", "launch", "--type=overlay", "--cwd=current"]
+		# --wait-for-child-to-exit: kitten печатает код выхода оверлея вместо
+		# id окна и завершается вместе с ним. Кодом 0 закрытие, 1 — листание
+		# влево, 2 — вправо (см. image_preview.navigation_code), поэтому
+		# ожидание не ограничено таймаутом: картинку можно смотреть сколько угодно.
+		args = ["kitten", "@", "launch", "--wait-for-child-to-exit", "--type=overlay", "--cwd=current"]
 		if get_log_path():
 			args.extend(["--env", "MAX_TERM_LOG_DIR=" + str(get_log_path().parent)])
 		args.extend([sys.executable, "-m", "max_term.image_preview", str(pImage)])
+		process = await asyncio.create_subprocess_exec(*args,
+			stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
 		try:
-			nCode, _, stderr = await self.run_process(*args)
-		except asyncio.TimeoutError as error:
-			raise RuntimeError("kitty не ответил. " + REMOTE_CONTROL_HINT) from error
-		if nCode:
+			stdout, stderr = await process.communicate()
+		except asyncio.CancelledError:
+			if process.returncode is None:
+				process.kill()
+			await process.communicate()
+			raise
+		# kitten печатает код выхода оверлея в stdout, но сам завершается
+		# с кодом 0, поэтому ориентируемся на напечатанный код (а не на
+		# returncode процесса kitten). При сигнале печатается имя сигнала
+		# или отрицательное число; непарсимое — считаем кодом 0.
+		sFirst = stdout.decode("utf-8", errors="replace").strip().splitlines()[0] if stdout.strip() else ""
+		try:
+			nCode = int(sFirst)
+		except ValueError:
+			nCode = process.returncode
+		# Коды 1/2 оверлей использует для листания (см. navigation_code),
+		# поэтому код выхода сам по себе не признак ошибки: kitten-клиент
+		# при сбое управления пишет диагноз в stderr, при штатном
+		# завершении оверлея stderr пуст.
+		if nCode not in (0, 1, 2) or (nCode != 0 and stderr.strip()):
 			logging.getLogger(__name__).error("Не удалось открыть оверлей kitty: код=%s stderr=%s", nCode, stderr.decode("utf-8", errors="replace"))
 			sError = stderr.decode(errors="replace").lower()
 			if any(sTerm in sError for sTerm in ("remote control", "socket", "connect", "tty")):
 				raise RuntimeError(REMOTE_CONTROL_HINT)
 			raise RuntimeError("kitty не смог открыть изображение поверх чата.")
+		return nCode
 
 	async def open(self, image):
 		if not shutil.which("kitten"):
 			raise RuntimeError("Не найден kitten. Просмотр картинок требует терминал kitty.")
-		await self.launch(await self.prepare(image))
+		# Код выхода оверлея: 0 — закрыто, 1 — листать влево, 2 — вправо.
+		return await self.launch(await self.prepare(image))
 
 	def close(self):
 		self.directory.cleanup()

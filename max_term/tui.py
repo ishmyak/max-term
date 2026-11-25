@@ -21,10 +21,31 @@ import os
 import re
 import shutil
 import webbrowser
+from pathlib import Path
 
-# Единый текст подсказок футера: только F-клавиши; тесты завязаны на «F2: вложения»,
-# изменения раскладки клавиш правятся здесь, а не в layout-выражении.
-FOOTER_HINTS = " F2: вложения · F3: панели · F6: файл · F4: 100 сообщений · F5: обновить · F8: статус"
+# Каталог пользовательских скриптов (F9): scripts/ рядом с приложением.
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+SCRIPT_TIMEOUT_SECONDS = 30
+# Меню скриптов: две колонки, ширина по колонкам + запас, но в пределах,
+# чтобы короткий список не растягивал оверлей на весь терминал.
+SCRIPT_PICKER_HINT = " ↑↓←→: выбор · Enter: запуск · Esc: закрыть"
+SCRIPT_PICKER_MIN_WIDTH = 30
+SCRIPT_PICKER_MAX_WIDTH = 52
+SCRIPT_PICKER_PADDING = 4
+SCRIPT_PICKER_COLUMN_GAP = 3
+SCRIPT_PICKER_HEIGHT = 8
+
+# Единый список подсказок футера: только F-клавиши; каждый элемент кликабелен
+# мышью (действие то же, что у клавиши — см. footer_click).
+FOOTER_ITEMS = [
+	("F2: вложения", "attachments"),
+	("F3: панели", "panels"),
+	("F6: файл", "file"),
+	("F4: 100 сообщений", "history"),
+	("F5: обновить", "refresh"),
+	("F8: статус", "online"),
+	("F9: скрипты", "scripts"),
+]
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.application.current import get_app
@@ -184,6 +205,9 @@ class CTerminal:
 		self.notificationTask = None
 		self.bImagePickerOpen = False
 		self.bFilePickerOpen = False
+		self.bScriptPickerOpen = False
+		self.scriptNames = []
+		self.nScriptIndex = 0
 		self.bEmojiPickerOpen = False
 		self.bAttaching = False
 		self.attachmentDrafts = defaultdict(list)
@@ -192,6 +216,7 @@ class CTerminal:
 		self.bOpeningImage = False
 		self.nImageIndex = 0
 		self.imageChoices = []
+		self.imageChoicesChatId = None
 		self.imageRanges = []
 		self.fileRanges = []
 		self.reactionRanges = []
@@ -215,7 +240,16 @@ class CTerminal:
 		self.sStatus = "Загрузка чатов…"
 		self.search = TextArea(height=1, multiline=False, prompt="Поиск: ")
 		self.search.buffer.on_text_changed += self.filter_changed
-		self.composer = TextArea(height=2, multiline=True, wrap_lines=True, focus_on_click=True)
+		self.composer = TextArea(
+			# Поле ввода растёт по мере набора (preferred из числа строк контента)
+			# вплоть до половины высоты окна; после отправки буфер очищается и
+			# высота снова сжимается до минимума. Callable раскрывается на каждом
+			# рендере, поэтому лимит следует за размером терминала.
+			# dont_extend_height: иначе свободное место окна распределялось бы
+			# по максимуму (до половины) даже при пустом поле.
+			height=lambda: Dimension(min=2, max=max(2, self.app.output.get_size().rows // 2)),
+			dont_extend_height=True, multiline=True, wrap_lines=True, focus_on_click=True)
+		self.composer.buffer.on_text_changed += self.composer_text_changed
 		self.filePath = TextArea(height=1, multiline=False, prompt="Файл: ", completer=PathCompleter(expanduser=True))
 		self.history = TextArea(read_only=True, scrollbar=True, wrap_lines=True, focusable=True)
 		self.history.control = CImageHistoryControl(self.history.buffer, self.click_history, CReactionProcessor(self), self.scroll_history)
@@ -237,6 +271,12 @@ class CTerminal:
 		chatFrame = Frame(chatBody, title=[("", "Чаты", self.hide_chats)])
 		self.emojiControl = FormattedTextControl(self.emoji_fragments)
 		self.emojiWindow = Window(self.emojiControl, height=1, wrap_lines=False)
+		self.scriptControl = FormattedTextControl(self.script_fragments, focusable=True,
+			get_cursor_position=lambda: Point(self.nScriptIndex % 2, self.nScriptIndex // 2))
+		scriptPicker = Frame(HSplit([
+			Window(FormattedTextControl(SCRIPT_PICKER_HINT), height=1),
+			Window(self.scriptControl, wrap_lines=False, ignore_content_width=True),
+		]), title="Скрипты", style="class:image-picker")
 		composerBody = HSplit([
 			ConditionalContainer(Window(FormattedTextControl(self.reply_banner_text), height=1, style="class:reply.banner"),
 				filter=Condition(lambda: self.replyTarget is not None)),
@@ -251,6 +291,13 @@ class CTerminal:
 				filter=Condition(lambda: bool(self.attachmentDrafts.get(self.chatId)))),
 			DynamicContainer(lambda: composerBody if self.nLayoutMode == 2 else composerFrame),
 		], width=Dimension(weight=4))
+		self.scriptFloat = Float(left=2, top=6, height=lambda: self.script_picker_height(),
+			width=lambda: self.script_picker_width(),
+			content=ConditionalContainer(scriptPicker, filter=Condition(lambda: self.bScriptPickerOpen)))
+		self.clearFloat = Float(left=0, top=0, height=1, width=lambda: self.clear_button_width(),
+			content=ConditionalContainer(
+				Window(FormattedTextControl(self.clear_button_fragments), height=1, style="class:clear.button"),
+				filter=Condition(lambda: bool(self.composer.text))))
 		layout = Layout(FloatContainer(content=HSplit([
 			ConditionalContainer(Window(FormattedTextControl(" MAX Term"), height=1, style="class:header"),
 				filter=Condition(lambda: self.bChromeVisible)),
@@ -261,6 +308,8 @@ class CTerminal:
 			]), filter=Condition(lambda: self.bChromeVisible)),
 		]), floats=[Float(left=2, right=2, top=2, bottom=2,
 			content=ConditionalContainer(imagePicker, filter=Condition(lambda: self.bImagePickerOpen))),
+			self.scriptFloat,
+			self.clearFloat,
 			Float(left=2, right=2, top=2, height=5,
 				content=ConditionalContainer(filePicker, filter=Condition(lambda: self.bFilePickerOpen))),
 			Float(left=0, top=0, width=1, height=1, z_index=100,
@@ -268,8 +317,10 @@ class CTerminal:
 					filter=Condition(lambda: self.bErrorVisible)))]), focused_element=self.composer)
 		self.app = Application(layout=layout, key_bindings=self.key_bindings(), full_screen=True, mouse_support=True, input=input, output=output, before_render=self.prepare_render, after_render=self.render_thumbnails, style=Style.from_dict({
 			"header": "bg:#30465f #ffffff bold",
-			"status": "bg:#263544 #ffffff",
-			"footer": "bg:#30465f #ffffff",
+			"status": "",
+			"footer": "",
+			"footer.key": "bg:#30465f #ffffff",
+			"clear.button": "bg:#3b4d63 #ffffff bold",
 			"footer.online": "bg:#30465f fg:#7bc96f bold",
 			"chat.current": "#5fd7ff bold",
 			"chat.highlight": "bg:#40576f #ffffff bold",
@@ -404,11 +455,77 @@ class CTerminal:
 		sSearch = self.search.text.casefold()
 		return [chat for chat in self.chats.values() if sSearch in chat.title.casefold()]
 
+	def composer_text_changed(self, buffer):
+		"""Текст поля ввода изменился: кнопка [X] видна только при непустом тексте."""
+		self.app.invalidate()
+
+	def clear_button_fragments(self):
+		"""Кнопка [X] в правом верхнем углу поля ввода: очистка всего текста."""
+		def on_mouse(event):
+			if event.event_type == MouseEventType.MOUSE_UP:
+				self.composer.buffer.reset()
+				self.app.invalidate()
+		return [("", "[X]", on_mouse)]
+
+	def clear_button_width(self):
+		"""Ширина кнопки [X] и её позиция в правом верхнем углу поля ввода.
+
+		Позиция читается из render_info композера на каждом рендере (как меню
+		скриптов), поэтому кнопка следует за полем при росте и ресайзе.
+		"""
+		oInfo = self.composer.window.render_info
+		if oInfo is not None:
+			nLeft = getattr(oInfo, "xpos", getattr(oInfo, "_x_offset", None))
+			nTop = getattr(oInfo, "ypos", getattr(oInfo, "_y_offset", None))
+			nWidth = getattr(oInfo, "window_width", None)
+			if nLeft is not None and nTop is not None and nWidth is not None:
+				self.clearFloat.left = max(1, nLeft + nWidth - 4)
+				self.clearFloat.top = max(1, nTop)
+		return 3
+
 	def footer_fragments(self):
-		"""Нижнее меню: подсказки F-клавиш; при включённом «в сети» — зелёный кружок."""
+		"""Нижнее меню: отдельные кнопки на прозрачном фоне, между ними прозрачные отступы.
+
+		Каждая кнопка несёт свою заливку (class:footer.key / footer.online);
+		зазоры между ними — пустые фрагменты без стиля, заливки всей панели нет.
+		"""
+		fragments = [("", " ")]
 		if self.bOnlineStatus:
-			return [("class:footer.online", " ● Онлайн "), ("", FOOTER_HINTS)]
-		return [("", FOOTER_HINTS)]
+			fragments.append(("class:footer.online", " ● Онлайн ", self.footer_click("online")))
+			fragments.append(("", "  "))
+		for nIndex, (sLabel, sAction) in enumerate(FOOTER_ITEMS):
+			if nIndex > 0:
+				fragments.append(("", "  "))
+			fragments.append(("class:footer.key", " " + sLabel + " ", self.footer_click(sAction)))
+		return fragments
+
+	def footer_click(self, sAction):
+		"""Обработчик клика по элементу нижнего меню — то же, что одноимённая F-клавиша."""
+		def on_mouse(event):
+			if event.event_type != MouseEventType.MOUSE_UP:
+				return
+			if sAction == "attachments":
+				self.show_image_picker()
+			elif sAction == "panels":
+				self.toggle_layout_mode()
+			elif sAction == "file":
+				self.show_file_picker()
+			elif sAction == "history":
+				if self.chatId is not None:
+					self.spawn(self.open_chat(self.chatId, 100))
+			elif sAction == "refresh":
+				self.spawn(self.refresh_chats())
+			elif sAction == "online":
+				self.spawn(self.toggle_online())
+			elif sAction == "scripts":
+				self.show_script_picker()
+		return on_mouse
+
+	def toggle_layout_mode(self):
+		"""F3/клик «F3: панели»: цикл раскладок (всё видно, …, хром скрыт)."""
+		self.nLayoutMode = (self.nLayoutMode + 1) % 3
+		self.bChromeVisible = self.nLayoutMode == 0
+		self.app.invalidate()
 
 	def filter_changed(self, buffer):
 		self.nHighlighted = 0
@@ -485,9 +602,7 @@ class CTerminal:
 
 		@bindings.add("f3")
 		def toggle_chrome(event):
-			self.nLayoutMode = (self.nLayoutMode + 1) % 3
-			self.bChromeVisible = self.nLayoutMode == 0
-			event.app.invalidate()
+			self.toggle_layout_mode()
 
 		@bindings.add("tab")
 		def next_panel(event):
@@ -497,7 +612,7 @@ class CTerminal:
 				else:
 					self.filePath.buffer.start_completion(select_first=True)
 				return
-			if self.bImagePickerOpen or self.bFilePickerOpen:
+			if self.bImagePickerOpen or self.bFilePickerOpen or self.bScriptPickerOpen:
 				return
 			if event.app.layout.has_focus(self.composer):
 				self.show_chats()
@@ -509,7 +624,7 @@ class CTerminal:
 
 		@bindings.add("c-f")
 		def search(event):
-			if self.bImagePickerOpen or self.bFilePickerOpen:
+			if self.bImagePickerOpen or self.bFilePickerOpen or self.bScriptPickerOpen:
 				return
 			self.show_chats()
 			event.app.layout.focus(self.search)
@@ -523,6 +638,9 @@ class CTerminal:
 				return
 			if self.bImagePickerOpen:
 				self.close_image_picker()
+				return
+			if self.bScriptPickerOpen:
+				self.close_script_picker()
 				return
 			self.show_chats()
 			event.app.layout.focus(self.chatWindow)
@@ -569,7 +687,7 @@ class CTerminal:
 			if event.app.current_buffer.selection_state is not None:
 				self.copy_selection()
 				return
-			if self.bImagePickerOpen or self.bFilePickerOpen:
+			if self.bImagePickerOpen or self.bFilePickerOpen or self.bScriptPickerOpen:
 				return
 			self.composer.buffer.reset()
 
@@ -594,6 +712,34 @@ class CTerminal:
 		@bindings.add("f8")
 		def toggle_online(event):
 			self.spawn(self.toggle_online())
+
+		@bindings.add("f9")
+		def show_scripts(event):
+			self.show_script_picker()
+
+		@bindings.add("up", filter=has_focus(self.scriptControl))
+		def previous_script(event):
+			if self.nScriptIndex >= 2:
+				self.nScriptIndex -= 2
+
+		@bindings.add("down", filter=has_focus(self.scriptControl))
+		def next_script(event):
+			if self.nScriptIndex + 2 < len(self.scriptNames):
+				self.nScriptIndex += 2
+
+		@bindings.add("left", filter=has_focus(self.scriptControl))
+		def previous_script_column(event):
+			if self.nScriptIndex % 2:
+				self.nScriptIndex -= 1
+
+		@bindings.add("right", filter=has_focus(self.scriptControl))
+		def next_script_column(event):
+			if self.nScriptIndex % 2 == 0 and self.nScriptIndex + 1 < len(self.scriptNames):
+				self.nScriptIndex += 1
+
+		@bindings.add("enter", filter=has_focus(self.scriptControl))
+		def run_selected_script(event):
+			self.spawn(self.run_script(self.scriptNames[self.nScriptIndex]))
 
 		@bindings.add("f2")
 		def show_images(event):
@@ -723,14 +869,155 @@ class CTerminal:
 				fragments.append(("", "\n"))
 		return fragments
 
-	def show_image_picker(self):
-		if self.bFilePickerOpen:
+	def align_script_picker(self):
+		"""Меню скриптов — оверлей ровно над полем ввода, левый край по полю.
+
+		Позиция читается из render_info поля ввода (заполняется при каждой
+		отрисовке) и выставляется во Float; метод дёргается из
+		script_picker_width на каждом рендере меню, поэтому при изменении
+		размера терминала или раскладки меню следует за полем ввода.
+		Без данных рендера (например, в тестах) позиция не трогается.
+		"""
+		oInfo = self.composer.window.render_info
+		if oInfo is None:
 			return
-		if self.bImagePickerOpen:
-			self.close_image_picker()
+		nLeft = getattr(oInfo, "xpos", getattr(oInfo, "_x_offset", None))
+		nTop = getattr(oInfo, "ypos", getattr(oInfo, "_y_offset", None))
+		if nLeft is None or nTop is None:
 			return
-		if self.bOpeningImage:
+		nColumns = 80
+		try:
+			nColumns = self.app.output.get_size().columns
+		except Exception:
+			pass
+		# Зажим у краёв экрана: не уезжать за левую границу и не обрезаться справа.
+		self.scriptFloat.left = max(1, min(nLeft, max(1, nColumns - SCRIPT_PICKER_MAX_WIDTH - 1)))
+		self.scriptFloat.top = max(1, nTop - self.script_picker_height() - 1)
+
+	def script_picker_width(self):
+		"""Ширина меню скриптов: две колонки по самой длинной строке + запас.
+
+		Раньше меню растягивалось на весь терминал (Float left=2, right=2);
+		широкие рамки вокруг коротких имён выглядят неопрятно. Заодно —
+		хук выравнивания меню над полем ввода (вызывается на каждом рендере).
+		Имена раскладываются по рядам (a b / c d / …), колонки выравниваются
+		по своей самой длинной строке, между ними — SCRIPT_PICKER_COLUMN_GAP.
+		"""
+		self.align_script_picker()
+		nRows = (len(self.scriptNames) + 1) // 2
+		nColWidths = [0, 0]
+		for nIndex, sName in enumerate(self.scriptNames):
+			nColWidths[nIndex % 2] = max(nColWidths[nIndex % 2], len(sName))
+		nContentWidth = nColWidths[0] + nColWidths[1]
+		if nRows and nColWidths[1]:
+			nContentWidth += SCRIPT_PICKER_COLUMN_GAP
+		nLongest = max(nContentWidth, len(SCRIPT_PICKER_HINT))
+		return max(SCRIPT_PICKER_MIN_WIDTH,
+			min(nLongest + SCRIPT_PICKER_PADDING, SCRIPT_PICKER_MAX_WIDTH))
+
+	def script_picker_height(self):
+		"""Высота меню скриптов: ряды списка в две колонки + подсказка и рамки.
+
+		Растёт под содержимое (скрипты в две колонки), но не выше прежнего
+		лимита SCRIPT_PICKER_HEIGHT, чтобы меню не заняло весь терминал.
+		"""
+		nRows = (len(self.scriptNames) + 1) // 2
+		return min(SCRIPT_PICKER_HEIGHT, nRows + 3)
+
+	def script_fragments(self):
+		fragments = []
+		nRows = (len(self.scriptNames) + 1) // 2
+		nColWidths = [0, 0]
+		for nIndex, sName in enumerate(self.scriptNames):
+			nColWidths[nIndex % 2] = max(nColWidths[nIndex % 2], len(sName))
+		for nRow in range(nRows):
+			for nColumn in range(2):
+				nIndex = nRow * 2 + nColumn
+				if nIndex >= len(self.scriptNames):
+					continue
+				def on_mouse(event, nIndex=nIndex):
+					if event.event_type == MouseEventType.MOUSE_UP:
+						self.nScriptIndex = nIndex
+						self.spawn(self.run_script(self.scriptNames[nIndex]))
+				sStyle = "class:chat.highlight" if nIndex == self.nScriptIndex else ""
+				sCell = self.scriptNames[nIndex].ljust(nColWidths[nColumn])
+				if nColumn == 0 and nIndex + 1 < len(self.scriptNames):
+					sCell += " " * SCRIPT_PICKER_COLUMN_GAP
+				fragments.append((sStyle, sCell, on_mouse))
+			if nRow < nRows - 1:
+				fragments.append(("", "\n"))
+		return fragments
+
+	def show_script_picker(self):
+		"""F9: меню скриптов из scripts/ рядом с приложением (имена без пути и .sh)."""
+		if self.bImagePickerOpen or self.bFilePickerOpen:
 			return
+		if self.bScriptPickerOpen:
+			self.close_script_picker()
+			return
+		scriptsDir = SCRIPTS_DIR
+		if not scriptsDir.is_dir():
+			self.set_status(f"Каталог скриптов не найден: {scriptsDir}")
+			return
+		self.scriptNames = sorted(
+			path.stem for path in scriptsDir.glob("*.sh")
+			if path.is_file() and not path.name.startswith("."))
+		if not self.scriptNames:
+			self.set_status(f"В каталоге {scriptsDir} нет .sh скриптов")
+			return
+		self.nScriptIndex = len(self.scriptNames) - 1
+		self.bScriptPickerOpen = True
+		self.app.layout.focus(self.scriptControl)
+		self.app.invalidate()
+
+	def close_script_picker(self):
+		self.bScriptPickerOpen = False
+		self.app.layout.focus(self.composer)
+		self.app.invalidate()
+
+	async def run_script(self, sName):
+		"""Выполнить выбранный скрипт и вставить его вывод в поле ввода чата."""
+		sPath = str(SCRIPTS_DIR / (sName + ".sh"))
+		self.close_script_picker()
+		self.set_status(f"Выполняю скрипт {sName}…")
+		try:
+			proc = await asyncio.create_subprocess_exec(
+				sPath, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+		except Exception as error:
+			self.set_status(f"Не удалось выполнить скрипт {sName}: {single_line(str(error))}")
+			return
+		try:
+			sOut, sErr = await asyncio.wait_for(proc.communicate(), SCRIPT_TIMEOUT_SECONDS)
+		except asyncio.TimeoutError:
+			proc.kill()
+			self.set_status(f"Скрипт {sName} не завершился за {SCRIPT_TIMEOUT_SECONDS} секунд")
+			return
+		if proc.returncode != 0:
+			sErrText = sErr.decode("utf-8", errors="replace").strip()
+			sStatus = f"Скрипт {sName} завершился с кодом {proc.returncode}"
+			if sErrText:
+				sStatus += ": " + single_line(sErrText)[:120]
+			self.set_status(sStatus)
+			return
+		sResult = sOut.decode("utf-8", errors="replace").rstrip("\n")
+		if not sResult:
+			self.set_status(f"Скрипт {sName} выполнен, вывод пуст")
+			return
+		if self.chatId is None:
+			self.set_status(f"Сначала выберите чат. Результат скрипта {sName} не вставлен")
+			return
+		if self.composer.text:
+			sResult = "\n" + sResult
+		self.composer.buffer.insert_text(sResult)
+		self.app.invalidate()
+		self.set_status(f"Результат скрипта {sName} вставлен в сообщение")
+
+	def _collect_image_choices(self):
+		"""Собрать список медиа-вложений открытого чата (пикер F2 и листание).
+
+		Порядок совпадает с порядком кликабельных маркеров в истории; метки
+		нужны только пикеру, листание использует сами вложения.
+		"""
 		self.imageChoices = []
 		for message in self.messages.get(self.chatId, {}).values():
 			for nIndex, image in enumerate(message.images):
@@ -740,6 +1027,17 @@ class CTerminal:
 			for nIndex, file in enumerate(message.files):
 				sLabel = f"{len(self.imageChoices) + 1}. {format_message(message)[:5]} {single_line(message.sender)}: {single_line(message.text)[:70]} · файл {nIndex + 1}"
 				self.imageChoices.append(CAttachmentChoice(file, sLabel))
+		self.imageChoicesChatId = self.chatId
+
+	def show_image_picker(self):
+		if self.bFilePickerOpen:
+			return
+		if self.bImagePickerOpen:
+			self.close_image_picker()
+			return
+		if self.bOpeningImage:
+			return
+		self._collect_image_choices()
 		if not self.imageChoices:
 			self.set_status("В загруженной истории этого чата нет вложений. F4: загрузить больше сообщений.")
 			return
@@ -878,23 +1176,42 @@ class CTerminal:
 		if image is None:
 			if not self.bImagePickerOpen or not self.imageChoices:
 				return
-			image = self.imageChoices[self.nImageIndex].attachment
+		else:
+			# Клик по маркеру/превью: листание ←/→ идёт по всем медиа
+			# открытого чата, поэтому список пересобираем под текущий чат.
+			if self.imageChoicesChatId != self.chatId:
+				self._collect_image_choices()
+			for nIndex, choice in enumerate(self.imageChoices):
+				if getattr(choice.attachment, "url", None) == getattr(image, "url", None):
+					self.nImageIndex = nIndex
+					break
+			else:
+				self.nImageIndex = 0
 		self.close_image_picker()
 		self.bOpeningImage = True
 		try:
 			viewer = self._image_viewer()
-			if image.kind == "file":
-				await self.open_attachment(image)
-			elif image.kind == "video":
-				self.set_status("Получаю ссылку на видео…")
-				sUrl = await self.backend.video_url(image)
-				self.set_status("Загружаю видео для просмотра…")
-				sWhere = await viewer.open_video(sUrl, image)
-				self.set_status(f"Видео открыто {sWhere}. Закройте плеер, чтобы продолжить.")
-			else:
-				self.set_status("Загружаю картинку для просмотра в kitty…")
-				await viewer.open(image)
-				self.set_status("Картинка открыта поверх чата: щёлкните по ней или нажмите любую клавишу для закрытия.")
+			while True:
+				image = self.imageChoices[self.nImageIndex].attachment
+				if image.kind == "file":
+					await self.open_attachment(image)
+					return
+				if image.kind == "video":
+					self.set_status("Получаю ссылку на видео…")
+					sUrl = await self.backend.video_url(image)
+					self.set_status("Загружаю видео для просмотра…")
+					sWhere = await viewer.open_video(sUrl, image)
+					self.set_status(f"Видео открыто {sWhere}. Закройте плеер, чтобы продолжить.")
+					return
+				self.set_status("Картинка открыта поверх чата: ←/→ листать, щёлкните по ней или нажмите любую клавишу для закрытия.")
+				nNav = await viewer.open(image)
+				# Коды выхода оверлея: 0 — закрыто, 1 — листать влево, 2 — вправо.
+				if nNav == 1 and self.nImageIndex > 0:
+					self.nImageIndex -= 1
+				elif nNav == 2 and self.nImageIndex < len(self.imageChoices) - 1:
+					self.nImageIndex += 1
+				else:
+					return
 		finally:
 			self.bOpeningImage = False
 

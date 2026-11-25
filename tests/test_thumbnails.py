@@ -48,7 +48,7 @@ class CThumbnailTests(unittest.IsolatedAsyncioTestCase):
 
 	async def test_aspect_ratio_uses_one_axis_and_actual_terminal_cell_size(self):
 		for nWidth, nHeight, cell, sExpected in ((160, 80, (8, 16), "r=2"),
-			(160, 10, (8, 16), "c=16"), (160, 40, (8, 32), "c=16"), (40, 160, (8, 16), "r=2")):
+			(160, 10, (8, 16), "c=19"), (160, 40, (8, 32), "c=19"), (40, 160, (8, 16), "r=2")):
 			self.load.return_value = bytes(16) + struct.pack(">II", nWidth, nHeight)
 			self.renderer.cell_size = lambda: cell
 			await self.renderer.prepare(self.image)

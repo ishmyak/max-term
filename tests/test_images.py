@@ -141,13 +141,15 @@ class CImageTests(unittest.IsolatedAsyncioTestCase):
 	async def test_remote_control_opens_overlay_without_resizing_chat_and_uses_safe_argument(self):
 		pImage = Path(self.viewer.directory.name) / "image '; touch unwanted.png"
 		pImage.write_bytes(PNG)
-		self.viewer.run_process = AsyncMock(return_value=(0, b"7", b""))
-		with patch("max_term.images.shutil.which", return_value="/usr/bin/kitten"):
-			await self.viewer.launch(pImage)
-		args = self.viewer.run_process.await_args.args
-		self.assertEqual(args[:6], ("kitten", "@", "launch", "--type=overlay", "--cwd=current", sys.executable))
+		process = SimpleNamespace(returncode=0)
+		process.communicate = AsyncMock(return_value=(b"", b""))
+		with patch("max_term.images.shutil.which", return_value="/usr/bin/kitten"), \
+				patch("max_term.images.asyncio.create_subprocess_exec", new=AsyncMock(return_value=process)) as spawn:
+			self.assertEqual(await self.viewer.launch(pImage), 0)
+		args = spawn.await_args.args
+		self.assertEqual(args[:7], ("kitten", "@", "launch", "--wait-for-child-to-exit", "--type=overlay", "--cwd=current", sys.executable))
 		self.assertNotIn("--keep-focus", args)
-		self.assertEqual(args[6:], ("-m", "max_term.image_preview", str(pImage.resolve())))
+		self.assertEqual(args[7:], ("-m", "max_term.image_preview", str(pImage.resolve())))
 
 	async def test_video_download_and_player_launch(self):
 		context, session = self.session_mock([b"\x00\x00\x00\x18ftypmp42", b"video-data"], 20)
@@ -278,22 +280,37 @@ class CImageTests(unittest.IsolatedAsyncioTestCase):
 			await self.viewer.download_video("http://cdn.example/video.mp4", Path(self.viewer.directory.name) / "v.mp4")
 		pImage = Path(self.viewer.directory.name) / "image '; touch unwanted.png"
 		pImage.write_bytes(PNG)
-		self.viewer.run_process = AsyncMock(return_value=(0, b"7", b""))
-		with patch("max_term.images.shutil.which", return_value="/usr/bin/kitten"):
+		process = SimpleNamespace(returncode=0)
+		process.communicate = AsyncMock(return_value=(b"", b""))
+		with patch("max_term.images.shutil.which", return_value="/usr/bin/kitten"), \
+				patch("max_term.images.asyncio.create_subprocess_exec", new=AsyncMock(return_value=process)) as spawn:
 			await self.viewer.launch(pImage)
-		args = self.viewer.run_process.await_args.args
-		self.assertEqual(args[:6], ("kitten", "@", "launch", "--type=overlay", "--cwd=current", sys.executable))
+		args = spawn.await_args.args
+		self.assertEqual(args[:7], ("kitten", "@", "launch", "--wait-for-child-to-exit", "--type=overlay", "--cwd=current", sys.executable))
 		self.assertNotIn("--keep-focus", args)
-		self.assertEqual(args[6:], ("-m", "max_term.image_preview", str(pImage.resolve())))
+		self.assertEqual(args[7:], ("-m", "max_term.image_preview", str(pImage.resolve())))
 
 	async def test_remote_control_failure_reports_settings_without_fallback(self):
 		pImage = Path(self.viewer.directory.name) / "image.png"
 		pImage.write_bytes(PNG)
-		self.viewer.run_process = AsyncMock(return_value=(1, b"", b"Remote control is disabled"))
-		with patch("max_term.images.shutil.which", return_value="/usr/bin/kitten"):
+		process = SimpleNamespace(returncode=1)
+		process.communicate = AsyncMock(return_value=(b"", b"Remote control is disabled"))
+		with patch("max_term.images.shutil.which", return_value="/usr/bin/kitten"), \
+				patch("max_term.images.asyncio.create_subprocess_exec", new=AsyncMock(return_value=process)) as spawn:
 			with self.assertRaisesRegex(RuntimeError, "allow_remote_control socket-only.*listen_on"):
 				await self.viewer.launch(pImage)
-		self.viewer.run_process.assert_awaited_once()
+		spawn.assert_awaited_once()
+
+	async def test_launch_uses_printed_exit_code_even_when_kitten_exits_zero(self):
+		# kitten печатает код выхода оверлея в stdout, а сам завершается с 0:
+		# ориентируемся на напечатанный код, иначе листание ←/→ теряется.
+		pImage = Path(self.viewer.directory.name) / "image.png"
+		pImage.write_bytes(PNG)
+		process = SimpleNamespace(returncode=0)
+		process.communicate = AsyncMock(return_value=(b"2\n", b""))
+		with patch("max_term.images.shutil.which", return_value="/usr/bin/kitten"), \
+				patch("max_term.images.asyncio.create_subprocess_exec", new=AsyncMock(return_value=process)):
+			self.assertEqual(await self.viewer.launch(pImage), 2)
 
 	async def test_missing_file_does_not_launch_kitty(self):
 		self.viewer.run_process = AsyncMock()

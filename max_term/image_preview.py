@@ -32,18 +32,19 @@ def terminal_size():
 
 
 def image_place(nColumns, nRows):
-	"""Прямоугольник попапа: не больше половины экрана, по центру.
+	"""Прямоугольник попапа: 60% экрана, по центру.
 
-	Высота и ширина не превышают половины соответствующих размеров окна;
-	kitten icat масштабирует большую картинку пропорционально под этот
-	прямоугольник, маленькие — оставляет в натуральном размере (scale-up
-	не включён). Возвращает строку WxH@leftxTop для --place.
+	Высота и ширина не превышают 60% соответствующих размеров окна
+	(прежние 50% + 20% по просьбе); kitten icat масштабирует большую
+	картинку пропорционально под этот прямоугольник, маленькие — оставляет
+	в натуральном размере (scale-up не включён). Возвращает строку
+	WxH@leftxTop для --place.
 	"""
-	nHalfW = max(1, nColumns // 2)
-	nHalfH = max(1, nRows // 2)
-	nLeft = max(0, (nColumns - nHalfW) // 2)
-	nTop = max(0, (nRows - nHalfH) // 2)
-	return f"{nHalfW}x{nHalfH}@{nLeft}x{nTop}"
+	nW = max(1, round(nColumns * 0.6))
+	nH = max(1, round(nRows * 0.6))
+	nLeft = max(0, (nColumns - nW) // 2)
+	nTop = max(0, (nRows - nH) // 2)
+	return f"{nW}x{nH}@{nLeft}x{nTop}"
 
 
 def scroll_image(sAmount):
@@ -54,6 +55,15 @@ def scroll_image(sAmount):
 	args.append(sAmount)
 	subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
 		stderr=subprocess.PIPE, check=True, timeout=5)
+
+
+def navigation_code(sNav):
+	"""Код выхода оверлея: 0 — закрыть, 1 — листать влево, 2 — листать вправо."""
+	if sNav == "left":
+		return 1
+	if sNav == "right":
+		return 2
+	return 0
 
 
 def wait_for_close(input, output, onScroll=None):
@@ -77,12 +87,19 @@ def wait_for_close(input, output, onScroll=None):
 							if match.group(1) == "M":
 								bLeftPressed = True
 							elif bLeftPressed:
-								return
+								return None
+					elif key.key == Keys.Left:
+						# Листание открытых медиа влево/вправо (родитель
+						# открывает соседнее вложение по коду выхода).
+						return "left"
+					elif key.key == Keys.Right:
+						return "right"
 					elif key.key not in (Keys.CPRResponse, Keys.Ignore):
-						return
+						return None
 		finally:
 			output.write("\x1b[?1000l\x1b[?1006l")
 			output.flush()
+	return None
 
 
 def show_image():
@@ -98,10 +115,10 @@ def show_image():
 	scroll_image("start")
 	input = create_input()
 	try:
-		wait_for_close(input, sys.stdout, scroll_image)
+		bNav = wait_for_close(input, sys.stdout, scroll_image)
 	finally:
 		input.close()
-	return 0
+	return navigation_code(bNav)
 
 
 def main():

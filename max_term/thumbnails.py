@@ -7,7 +7,7 @@ import struct
 import termios
 
 
-THUMBNAIL_COLUMNS = 16
+THUMBNAIL_COLUMNS = 19
 THUMBNAIL_INDENT = 6
 
 

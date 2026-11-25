@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 
 from prompt_toolkit.input import create_pipe_input
 
-from max_term.image_preview import image_place, main, scroll_image, terminal_size, wait_for_close
+from max_term.image_preview import image_place, main, navigation_code, scroll_image, terminal_size, wait_for_close
 
 
 class CImagePreviewTests(unittest.IsolatedAsyncioTestCase):
@@ -59,17 +59,22 @@ class CImagePreviewTests(unittest.IsolatedAsyncioTestCase):
 			run.return_value.stderr = b"invalid image"
 			self.assertEqual(main(), 2)
 			run.assert_called_once_with(
-				["kitten", "icat", "--stdin=no", "--place", "60x15@30x7", "image '; touch unwanted.png"],
+				["kitten", "icat", "--stdin=no", "--place", "72x18@24x6", "image '; touch unwanted.png"],
 				stderr=subprocess.PIPE)
 			create.assert_not_called()
 
-	def test_image_place_is_half_screen_proportional_and_centered(self):
-		self.assertEqual(image_place(120, 30), "60x15@30x7")
-		self.assertEqual(image_place(80, 24), "40x12@20x6")
-		self.assertEqual(image_place(79, 25), "39x12@20x6")
+	def test_image_place_is_60_percent_screen_proportional_and_centered(self):
+		self.assertEqual(image_place(120, 30), "72x18@24x6")
+		self.assertEqual(image_place(80, 24), "48x14@16x5")
+		self.assertEqual(image_place(79, 25), "47x15@16x5")
 		# Минимальный попап: не бывает нулевых размеров.
-		self.assertEqual(image_place(3, 2), "1x1@1x0")
+		self.assertEqual(image_place(3, 2), "2x1@0x0")
 		self.assertEqual(image_place(1, 1), "1x1@0x0")
+
+	def test_navigation_code_maps_directions_to_overlay_exit_codes(self):
+		self.assertEqual(navigation_code(None), 0)
+		self.assertEqual(navigation_code("left"), 1)
+		self.assertEqual(navigation_code("right"), 2)
 
 	def test_terminal_size_falls_back_when_terminal_does_not_report(self):
 		with patch("max_term.image_preview.os.get_terminal_size", side_effect=OSError):
@@ -119,6 +124,41 @@ class CImagePreviewTests(unittest.IsolatedAsyncioTestCase):
 					process.wait()
 				os.close(master)
 				os.close(slave)
+
+	def test_arrow_keys_exit_preview_with_navigation_codes(self):
+		with tempfile.TemporaryDirectory() as directory:
+			pKitten = Path(directory) / "kitten"
+			pKitten.write_text('#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$MAX_TERM_PREVIEW_LOG"\nprintf \'preview-rendered\\n\'\n')
+			pKitten.chmod(0o700)
+			for sKey, nCode in (("\x1b[C", 2), ("\x1b[D", 1)):
+				with self.subTest(key=sKey.encode()):
+					pLog = Path(directory) / "commands.log"
+					pLog.write_text("")
+					master, slave = os.openpty()
+					process = None
+					try:
+						environment = dict(os.environ, PATH=directory + os.pathsep + os.environ.get("PATH", ""),
+							PYTHONDONTWRITEBYTECODE="1", KITTY_WINDOW_ID="17", MAX_TERM_PREVIEW_LOG=str(pLog))
+						process = subprocess.Popen([sys.executable, "-m", "max_term.image_preview", "sample.png"],
+							stdin=slave, stdout=slave, stderr=slave, cwd=Path(__file__).resolve().parents[1], env=environment)
+						data = b""
+						deadline = time.monotonic() + 3
+						while b"\x1b[?1006h" not in data and time.monotonic() < deadline:
+							if select.select([master], [], [], 0.05)[0]:
+								data += os.read(master, 65536)
+							if process.poll() is not None:
+								break
+						self.assertIn(b"\x1b[?1006h", data, data.decode(errors="replace"))
+						os.write(master, sKey.encode())
+						# Стрелки листания не закрывают просмотр молча: процесс
+						# сообщает направление кодом выхода (1 — влево, 2 — вправо).
+						self.assertEqual(process.wait(timeout=2), nCode)
+					finally:
+						if process is not None and process.poll() is None:
+							process.kill()
+							process.wait()
+						os.close(master)
+						os.close(slave)
 
 	def test_scroll_is_addressed_to_preview_window_without_reading_keyboard(self):
 		with patch.dict("max_term.image_preview.os.environ", {"KITTY_WINDOW_ID": "17"}), patch("max_term.image_preview.subprocess.run") as run:
