@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 #
-# prazdnik.sh — народные праздники дня, подсекция «Народные» секции
-# «Праздники и памятные дни»:
+# prazdnik.sh — праздники дня, подсекции «Международные» (все), «Национальные»
+# (только Россия) и «Народные» секции «Праздники и памятные дни»:
 #
-#   🎊 7 июля, вторник · Народные праздники
-#      Россия, Белоруссия, Украина — Иван Купала
-#      Япония — Танабата, или фестиваль Звёзд
+#   🎊 7 июля, вторник · Праздники дня
+#      Международные:
+#      — Всемирный день поцелуя
+#      Россия:
+#      — День военного миротворца
+#      Народные:
+#      — Россия, Белоруссия, Украина — Иван Купала
 #
 # Данные: ru.wikipedia.org, страница-дата («7 июля»).
 #
@@ -55,6 +59,7 @@ week = ['понедельник','вторник','среда','четверг',
 def clean(t):
     t = re.sub(r'\{\{Флагификация\|([^}|]*)\|?[^}]*\}\}', r'\1', t, flags=re.I)  # {{Флагификация|Россия}} → Россия
     t = re.sub(r'\{\{iw\|([^}|]*)\|([^}|]*)\|[^}]*\}\}', r'\2', t, flags=re.I)
+    t = re.sub(r'\{\{нп1\|([^}|]*)\|?[^}]*\}\}', r'\1', t, flags=re.I)  # {{нп1|Русское|...|...|English}} → Русское
     t = re.sub(r'\[\[Файл:[^\]]*\]\]', '', t)
     t = re.sub(r'{{[^}]*}}', '', t)
     t = re.sub(r'<ref[^>]*>.*?</ref>', '', t, flags=re.S)
@@ -63,6 +68,7 @@ def clean(t):
     t = re.sub(r'\[\[([^\]]*)\]\]', r'\1', t)
     t = re.sub(r'<[a-z][a-z0-9]*[^>]*>', '', t)
     t = re.sub(r'</[a-z][a-z0-9]*>', '', t)
+    t = re.sub(r'\s*\(\d{3,4}\)\s*$', '', t)   # приписки года «(1992)»/«(2002)»
     t = re.sub(r'\s+', ' ', t).strip()
     return t.rstrip(';.')
 
@@ -74,25 +80,52 @@ head = '%d %s, %s' % (today.day, gen[today.month-1], week[today.weekday()])
 
 m = re.search(r'^==+[^\n]*Праздники и памятные дни[^\n]*==+\s*\n(.*?)(?=^==[^=]|\Z)',
               wt, re.M | re.S)
-folk = None
-if m:
-    folk = re.search(r'^===\s*Народные\s*===\s*\n(.*?)(?=^===[^=]|\Z)', m.group(1), re.M | re.S)
+body = m.group(1) if m else ''
 
-if not folk:
-    print('🎊 %s · Народных праздников нет' % head); sys.exit(0)
+def sub_section(sName):
+    return re.search(r'^===\s*%s\s*===\s*\n(.*?)(?=^===[^=]|\Z)' % sName,
+                     body, re.M | re.S)
 
-items = []
-for line in folk.group(1).split('\n'):
-    ls = line.strip()
-    if ls.startswith('*'):
-        t = clean(ls[1:].strip())
-        if t:
-            items.append(t)
+def collect(section):
+    items = []
+    for line in section.group(1).split('\n'):
+        ls = line.strip()
+        if ls.startswith('*'):
+            t = clean(ls[1:].strip())
+            if t:
+                items.append(t)
+    return items
 
-if not items:
-    print('🎊 %s · Народных праздников нет' % head); sys.exit(0)
+groups = []                      # (заголовок группы, записи)
+sec = sub_section('Международные')
+if sec:
+    groups.append(('Международные', collect(sec)))
+sec = sub_section('Национальные')
+if sec:
+    # Российские праздники: строки с упоминанием России
+    items = []
+    for line in sec.group(1).split('\n'):
+        ls = line.strip()
+        if ls.startswith('*') and 'Россия' in ls:
+            t = clean(ls[1:].strip())
+            t = re.sub(r'^[^—–-]+[—–-]\s*', '', t)  # префикс стран («Россия —», «Бел., Россия, … —»)
+            if t:
+                items.append(t)
+    if items:
+        groups.append(('Россия', items))
+sec = sub_section('Народные')
+if sec:
+    groups.append(('Народные', collect(sec)))
 
-print('🎊 %s · Народные праздники' % head)
-for t in items:
-    print('   ' + t[0].upper() + t[1:])
+groups = [(lbl, items) for lbl, items in groups if items]
+if not groups:
+    print('🎊 %s · Праздников нет' % head); sys.exit(0)
+
+print('🎊 %s · Праздники дня' % head)
+for lbl, items in groups:
+    print('   %s:' % lbl)
+    for t in items[:12]:
+        print('   — ' + t[0].upper() + t[1:])
+    if len(items) > 12:
+        print('   — …')
 PY

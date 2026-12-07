@@ -1,4 +1,4 @@
-from pymax import WebClient
+from pymax import Client, WebClient
 import logging
 
 from pydantic import ValidationError
@@ -13,7 +13,36 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
 
-class CWebProtocol(TcpProtocol):
+class CMaxProtocol(TcpProtocol):
+	def decode(self, raw):
+		frame = super().decode(raw)
+		self.normalize_stickers(frame.payload)
+		return frame
+
+	@classmethod
+	def normalize_stickers(cls, value):
+		if isinstance(value, dict):
+			attachments = value.get("attaches")
+			if isinstance(attachments, list):
+				for attachment in attachments:
+					if isinstance(attachment, dict) and attachment.get("_type") == "STICKER":
+						# MAX может опустить версию стикера, обязательную в pymax.
+						attachment.setdefault("time", 0)
+			for item in value.values():
+				cls.normalize_stickers(item)
+		elif isinstance(value, list):
+			for item in value:
+				cls.normalize_stickers(item)
+
+
+class CPhoneClient(Client):
+	def _build_connection(self):
+		connection = super()._build_connection()
+		connection.protocol = CMaxProtocol()
+		return connection
+
+
+class CWebProtocol(CMaxProtocol):
 	# MAX WebSocket now carries the same binary v10 frames as the TCP client.
 	pass
 

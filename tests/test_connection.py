@@ -8,9 +8,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from pymax import ExtraConfig
 from pymax.protocol import OutboundFrame, InboundFrame, Opcode
 from pymax.api.messages.service import MessageService
+from pymax.types.domain.login import LoginResponse
 from websockets.exceptions import ConnectionClosedError
 
-from max_term.connection import CWebClient, CWebSocketTransport, CPendingRequests, CWebProtocol
+from max_term.connection import CPhoneClient, CWebClient, CWebSocketTransport, CPendingRequests, CWebProtocol
 
 
 class CConnectionTests(unittest.IsolatedAsyncioTestCase):
@@ -99,6 +100,23 @@ class CConnectionTests(unittest.IsolatedAsyncioTestCase):
 		self.assertEqual(msgpack.unpackb(protocol.encode(frame)[10:], raw=False)["messageId"], messageId)
 		client = CWebClient(extra_config=ExtraConfig(telemetry=False, log_level="CRITICAL"))
 		self.assertIsInstance(client._build_connection().protocol, CWebProtocol)
+
+	def test_login_accepts_stickers_without_time(self):
+		sticker = {
+			"_type": "STICKER", "stickerId": 1, "url": "https://example.com/sticker",
+			"width": 32, "height": 32, "stickerType": "STATIC", "audio": False,
+		}
+		payload = {"chats": [{"id": 1, "type": "DIALOG", "status": "ACTIVE", "owner": 2, "lastMessage": {
+			"id": "10", "sender": 2, "time": 100, "type": "USER",
+			"attaches": [sticker, dict(sticker, time=42)],
+		}}]}
+		for client in (CWebClient(), CPhoneClient(phone="+79000000000")):
+			with self.subTest(client=type(client).__name__):
+				protocol = client._build_connection().protocol
+				wire = protocol.encode(OutboundFrame(ver=10, cmd=1, opcode=Opcode.LOGIN, seq=1, payload=payload))
+				login = LoginResponse.model_validate(protocol.decode(wire).payload)
+				attachments = login.chats[0].last_message.attaches
+				self.assertEqual([item.time for item in attachments], [0, 42])
 
 	async def test_binary_session_init_over_websocket_reader_receives_handshake(self):
 		client = CWebClient(extra_config=ExtraConfig(telemetry=False, log_level="CRITICAL"))

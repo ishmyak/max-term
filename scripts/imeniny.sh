@@ -72,7 +72,7 @@ if len(sys.argv) > 2 and sys.argv[2]:
 
 m = re.search(r'^==+\s*Именины\s*==+\s*\n(.*?)(?=^==+\s*|\Z)', wt, re.M | re.S)
 if not m:
-    print('🎂 Именины на %d %s не найдены' % (today.day, gen[today.month-1])); sys.exit(1)
+    print('🎂 Именины на %d %s не найдены' % (today.day, gen[today.month-1])); sys.exit(0)
 
 bullets = []
 for l in m.group(1).split('\n'):
@@ -86,7 +86,7 @@ for l in m.group(1).split('\n'):
         bullets.append(b)
 
 if not bullets:
-    print('🎂 Именины на %d %s не найдены' % (today.day, gen[today.month-1])); sys.exit(1)
+    print('🎂 Именины на %d %s не найдены' % (today.day, gen[today.month-1])); sys.exit(0)
 
 print('🎂 %d %s, %s · Именины' % (today.day, gen[today.month-1], week[today.weekday()]))
 for b in bullets:

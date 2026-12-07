@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 class CAccountBackend(CBackendBase):
 	def __init__(self, sStateDir, sPhone=None, sProxy=None):
-		from pymax import Client, ExtraConfig, ConsolePasswordProvider, SyncOverrides
+		from pymax import ExtraConfig, ConsolePasswordProvider, SyncOverrides
 		pStateDir = Path(sStateDir).expanduser()
 		pStateDir.mkdir(mode=0o700, parents=True, exist_ok=True)
 		pStateDir.chmod(0o700)
@@ -23,7 +23,8 @@ class CAccountBackend(CBackendBase):
 		config = ExtraConfig(proxy=sProxy, telemetry=False, log_level="ERROR", sync=SyncOverrides(chats_sync=-1))
 		options = dict(work_dir=str(pStateDir), extra_config=config)
 		if sPhone:
-			self.client = Client(phone=sPhone, session_name="phone.db", password_provider=ConsolePasswordProvider(), **options)
+			from .connection import CPhoneClient
+			self.client = CPhoneClient(phone=sPhone, session_name="phone.db", password_provider=ConsolePasswordProvider(), **options)
 		else:
 			from .auth import CQRAuthFlow
 			from .connection import CWebClient
