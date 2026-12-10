@@ -31,17 +31,17 @@ def terminal_size():
 	return size.columns, size.lines
 
 
-def image_place(nColumns, nRows):
-	"""Прямоугольник попапа: 60% экрана, по центру.
+def image_place(nColumns, nRows, *, bEnlarged=False):
+	"""Прямоугольник попапа по центру, 60% экрана или 72% при увеличении.
 
-	Высота и ширина не превышают 60% соответствующих размеров окна
-	(прежние 50% + 20% по просьбе); kitten icat масштабирует большую
-	картинку пропорционально под этот прямоугольник, маленькие — оставляет
+	Kitten icat масштабирует большую картинку пропорционально под этот
+	прямоугольник, маленькие оставляет
 	в натуральном размере (scale-up не включён). Возвращает строку
 	WxH@leftxTop для --place.
 	"""
-	nW = max(1, round(nColumns * 0.6))
-	nH = max(1, round(nRows * 0.6))
+	dScale = 0.72 if bEnlarged else 0.6
+	nW = max(1, round(nColumns * dScale))
+	nH = max(1, round(nRows * dScale))
 	nLeft = max(0, (nColumns - nW) // 2)
 	nTop = max(0, (nRows - nH) // 2)
 	return f"{nW}x{nH}@{nLeft}x{nTop}"
@@ -103,11 +103,9 @@ def wait_for_close(input, output, onScroll=None):
 
 
 def show_image():
-	# Попап не должен превышать половину экрана: картинка масштабируется
-	# пропорционально под прямоугольник --place (по умолчанию icat тянет
-	# её на всю ширину окна).
+	sPlace = image_place(*terminal_size(), bEnlarged="--enlarged" in sys.argv[2:])
 	result = subprocess.run(
-		["kitten", "icat", "--stdin=no", "--place", image_place(*terminal_size()), sys.argv[1]],
+		["kitten", "icat", "--stdin=no", "--place", sPlace, sys.argv[1]],
 		stderr=subprocess.PIPE)
 	if result.returncode:
 		logging.getLogger(__name__).error("kitten icat: код=%s stderr=%s", result.returncode, result.stderr.decode("utf-8", errors="replace"))

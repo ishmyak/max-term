@@ -532,14 +532,14 @@ class CReactionUITests(unittest.IsolatedAsyncioTestCase):
 					self.assertEqual(terminal.history.document.translate_index_to_position(terminal.reactionRanges[0][0])[1], 0)
 				# Counter hit offsets also stay correct with the inline panel open.
 				await click_sender("7", secondCell=True)
-				# Own counter has the gray style on the actual screen.
+				# Own counter has the selection color on the actual screen.
 				start, stop = terminal.ownReactionRanges[0]
 				row, column = terminal.history.document.translate_index_to_position(start)
 				await wait_until(lambda: (row, column) in terminal.history.window.render_info._rowcol_to_yx)
 				y, x = terminal.history.window.render_info._rowcol_to_yx[row, column]
 				cell = terminal.app.renderer._last_screen.data_buffer[y][x]
 				self.assertIn("class:reaction.own", cell.style)
-				self.assertEqual(terminal.app._merged_style.get_attrs_for_style_str(cell.style).bgcolor, "666666")
+				self.assertEqual(terminal.app._merged_style.get_attrs_for_style_str(cell.style).bgcolor, "8e6a52")
 				self.assertEqual(terminal.history.text[start:stop], "👎 1")
 				await click_index(start, secondCell=True)
 				await wait_until(lambda: message.ownReaction is None)
@@ -549,7 +549,7 @@ class CReactionUITests(unittest.IsolatedAsyncioTestCase):
 				await click_sender("7", secondCell=True)
 				await click_index(terminal.imageRanges[0][0] + 2)
 				await wait_until(lambda: terminal.imageViewer.open.await_count == 1)
-				terminal.imageViewer.open.assert_awaited_once_with(image)
+				terminal.imageViewer.open.assert_awaited_once_with(image, bEnlarged=True)
 				# Same message ID in another chat never inherits the open panel.
 				await terminal.open_chat(2)
 				self.assertIsNone(terminal.reactionSelector)

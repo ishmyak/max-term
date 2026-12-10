@@ -1,0 +1,63 @@
+# -*- coding: utf-8 -*-
+"""Автоматически сгенерировано tools/go_theme_convert.py. Не редактировать.
+Источник: opencode internal/tui/theme/tokyonight.go (коммит 73ee493265acf15fcd8caab2bc8cd3bd375b63cb)."""
+
+from .base import CAdaptiveColor, CBaseTheme
+
+
+class CTokyoNightTheme(CBaseTheme):
+	"""Python-порт Go-темы tokyonight из internal/tui/theme/tokyonight.go."""
+
+	def __init__(self):
+		super().__init__()
+		self.PrimaryColor = CAdaptiveColor(Dark="#82aaff", Light="#2e7de9")
+		self.SecondaryColor = CAdaptiveColor(Dark="#c099ff", Light="#9854f1")
+		self.AccentColor = CAdaptiveColor(Dark="#ff966c", Light="#b15c00")
+		self.ErrorColor = CAdaptiveColor(Dark="#ff757f", Light="#f52a65")
+		self.WarningColor = CAdaptiveColor(Dark="#ff966c", Light="#b15c00")
+		self.SuccessColor = CAdaptiveColor(Dark="#c3e88d", Light="#587539")
+		self.InfoColor = CAdaptiveColor(Dark="#82aaff", Light="#2e7de9")
+		self.TextColor = CAdaptiveColor(Dark="#c8d3f5", Light="#3760bf")
+		self.TextMutedColor = CAdaptiveColor(Dark="#636da6", Light="#848cb5")
+		self.TextEmphasizedColor = CAdaptiveColor(Dark="#ffc777", Light="#8c6c3e")
+		self.BackgroundColor = CAdaptiveColor(Dark="#222436", Light="#e1e2e7")
+		self.BackgroundSecondaryColor = CAdaptiveColor(Dark="#1e2030", Light="#d5d6db")
+		self.BackgroundDarkerColor = CAdaptiveColor(Dark="#191B29", Light="#f0f0f5")
+		self.BorderNormalColor = CAdaptiveColor(Dark="#3b4261", Light="#a8aecb")
+		self.BorderFocusedColor = CAdaptiveColor(Dark="#82aaff", Light="#2e7de9")
+		self.BorderDimColor = CAdaptiveColor(Dark="#2f334d", Light="#c8c9ce")
+		self.DiffAddedColor = CAdaptiveColor(Dark="#4fd6be", Light="#1e725c")
+		self.DiffRemovedColor = CAdaptiveColor(Dark="#c53b53", Light="#c53b53")
+		self.DiffContextColor = CAdaptiveColor(Dark="#828bb8", Light="#7086b5")
+		self.DiffHunkHeaderColor = CAdaptiveColor(Dark="#828bb8", Light="#7086b5")
+		self.DiffHighlightAddedColor = CAdaptiveColor(Dark="#b8db87", Light="#4db380")
+		self.DiffHighlightRemovedColor = CAdaptiveColor(Dark="#e26a75", Light="#f52a65")
+		self.DiffAddedBgColor = CAdaptiveColor(Dark="#20303b", Light="#d5e5d5")
+		self.DiffRemovedBgColor = CAdaptiveColor(Dark="#37222c", Light="#f7d8db")
+		self.DiffContextBgColor = CAdaptiveColor(Dark="#222436", Light="#e1e2e7")
+		self.DiffLineNumberColor = CAdaptiveColor(Dark="#545c7e", Light="#848cb5")
+		self.DiffAddedLineNumberBgColor = CAdaptiveColor(Dark="#1b2b34", Light="#c5d5c5")
+		self.DiffRemovedLineNumberBgColor = CAdaptiveColor(Dark="#2d1f26", Light="#e7c8cb")
+		self.MarkdownTextColor = CAdaptiveColor(Dark="#c8d3f5", Light="#3760bf")
+		self.MarkdownHeadingColor = CAdaptiveColor(Dark="#c099ff", Light="#9854f1")
+		self.MarkdownLinkColor = CAdaptiveColor(Dark="#82aaff", Light="#2e7de9")
+		self.MarkdownLinkTextColor = CAdaptiveColor(Dark="#86e1fc", Light="#007197")
+		self.MarkdownCodeColor = CAdaptiveColor(Dark="#c3e88d", Light="#587539")
+		self.MarkdownBlockQuoteColor = CAdaptiveColor(Dark="#ffc777", Light="#8c6c3e")
+		self.MarkdownEmphColor = CAdaptiveColor(Dark="#ffc777", Light="#8c6c3e")
+		self.MarkdownStrongColor = CAdaptiveColor(Dark="#ff966c", Light="#b15c00")
+		self.MarkdownHorizontalRuleColor = CAdaptiveColor(Dark="#636da6", Light="#848cb5")
+		self.MarkdownListItemColor = CAdaptiveColor(Dark="#82aaff", Light="#2e7de9")
+		self.MarkdownListEnumerationColor = CAdaptiveColor(Dark="#86e1fc", Light="#007197")
+		self.MarkdownImageColor = CAdaptiveColor(Dark="#82aaff", Light="#2e7de9")
+		self.MarkdownImageTextColor = CAdaptiveColor(Dark="#86e1fc", Light="#007197")
+		self.MarkdownCodeBlockColor = CAdaptiveColor(Dark="#c8d3f5", Light="#3760bf")
+		self.SyntaxCommentColor = CAdaptiveColor(Dark="#636da6", Light="#848cb5")
+		self.SyntaxKeywordColor = CAdaptiveColor(Dark="#c099ff", Light="#9854f1")
+		self.SyntaxFunctionColor = CAdaptiveColor(Dark="#82aaff", Light="#2e7de9")
+		self.SyntaxVariableColor = CAdaptiveColor(Dark="#ff757f", Light="#f52a65")
+		self.SyntaxStringColor = CAdaptiveColor(Dark="#c3e88d", Light="#587539")
+		self.SyntaxNumberColor = CAdaptiveColor(Dark="#ff966c", Light="#b15c00")
+		self.SyntaxTypeColor = CAdaptiveColor(Dark="#ffc777", Light="#8c6c3e")
+		self.SyntaxOperatorColor = CAdaptiveColor(Dark="#86e1fc", Light="#007197")
+		self.SyntaxPunctuationColor = CAdaptiveColor(Dark="#c8d3f5", Light="#3760bf")

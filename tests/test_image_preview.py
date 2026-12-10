@@ -71,6 +71,17 @@ class CImagePreviewTests(unittest.IsolatedAsyncioTestCase):
 		self.assertEqual(image_place(3, 2), "2x1@0x0")
 		self.assertEqual(image_place(1, 1), "1x1@0x0")
 
+	def test_enlarged_preview_argument_increases_both_axes_by_20_percent(self):
+		with patch("max_term.image_preview.sys.argv", ["preview", "sample.png", "--enlarged"]), \
+				patch("max_term.image_preview.os.get_terminal_size", return_value=os.terminal_size((100, 50))), \
+				patch("max_term.image_preview.subprocess.run") as run:
+			run.return_value.returncode = 2
+			run.return_value.stderr = b""
+			self.assertEqual(main(), 2)
+			run.assert_called_once_with(
+				["kitten", "icat", "--stdin=no", "--place", "72x36@14x7", "sample.png"],
+				stderr=subprocess.PIPE)
+
 	def test_navigation_code_maps_directions_to_overlay_exit_codes(self):
 		self.assertEqual(navigation_code(None), 0)
 		self.assertEqual(navigation_code("left"), 1)

@@ -94,12 +94,12 @@ class CDisplayTests(unittest.IsolatedAsyncioTestCase):
 					self.assertIn(sSource, terminal.history.text)
 					await click(terminal.imageRanges[0][0] + 2)
 					await self.wait_until(lambda: terminal.imageViewer.open.await_count == (120, 40, 80).index(columns) + 1)
-				terminal.imageViewer.open.assert_awaited_with(message.images[0])
+				terminal.imageViewer.open.assert_awaited_with(message.images[0], bEnlarged=True)
 			finally:
 				input.send_text("\x11")
 				await asyncio.wait_for(task, 2)
 
-	async def test_transparent_scrollbar_tracks_visual_rows_of_emoji_giant_line(self):
+	async def test_tinted_scrollbar_tracks_visual_rows_of_emoji_giant_line(self):
 		with create_pipe_input() as input:
 			backend = CDemoBackend()
 			backend.messages = [CMessage("1", 1, "Иван❤️", "⚠️ ❤️ 👍🏽 🇷🇺 1️⃣ " * 90)]
@@ -111,7 +111,11 @@ class CDisplayTests(unittest.IsolatedAsyncioTestCase):
 				return terminal.history.window.vertical_scroll, terminal.history.window.vertical_scroll_2
 			def thumb():
 				screen = terminal.app.renderer._last_screen
-				rows = [y for y, row in screen.data_buffer.items() for char in row.values() if char.char == "┃" and "scrollbar.thumb" in char.style]
+				cells = [(y, char) for y, row in screen.data_buffer.items() for char in row.values()
+					if "scrollbar.thumb" in char.style]
+				self.assertTrue(cells)
+				self.assertTrue(all(char.char == " " for _, char in cells))
+				rows = [y for y, _ in cells]
 				return min(rows), max(rows)
 			async def wheel(up):
 				info = terminal.history.window.render_info
@@ -121,8 +125,12 @@ class CDisplayTests(unittest.IsolatedAsyncioTestCase):
 				await self.wait_until(lambda: terminal.app.render_counter > nRender)
 			try:
 				await self.wait_until(lambda: 1 in terminal.ready and terminal.history.window.render_info is not None and terminal.history.window.render_info.get_height_for_line(0) > 30)
-				for sClass in ("scrollbar.track", "scrollbar.thumb"):
-					self.assertEqual(terminal.app.style.get_attrs_for_style_str("class:" + sClass).bgcolor, "default")
+				style = terminal.app.style
+				track = style.get_attrs_for_style_str("class:scrollbar.track").bgcolor
+				thumbBackground = style.get_attrs_for_style_str("class:scrollbar.thumb").bgcolor
+				self.assertRegex(track, r"^[0-9a-f]{6}$")
+				self.assertRegex(thumbBackground, r"^[0-9a-f]{6}$")
+				self.assertNotEqual(track, thumbBackground)
 				for up in (True, False, True):
 					previous, previousThumb = position(), thumb()[0]
 					changed = 0

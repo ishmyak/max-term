@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import os
+import re
 from types import SimpleNamespace
 from pathlib import Path
 import tempfile
@@ -12,13 +13,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from prompt_toolkit.data_structures import Point, Size
 from prompt_toolkit.application.current import set_app
 from prompt_toolkit.input import DummyInput, create_pipe_input
-from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.output import ColorDepth, DummyOutput
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 
 from max_term.model import CDemoBackend, CBackendBase, CFileAttachment, CImage, CMessage, CSharePreview, file_size_label, format_message, safe_text
 from max_term.tui import CTerminal, FOOTER_ITEMS, SCRIPT_PICKER_MAX_WIDTH, SCRIPT_PICKER_MIN_WIDTH, SCRIPT_PICKER_PADDING, SCRIPT_PICKER_HINT, SCRIPT_PICKER_HEIGHT
 from max_term.thumbnails import CThumbnailRenderer
+from max_term.themes import theme_names, theme_style
+from max_term.go_theme import CBaseTheme, get_theme
 
 
 class CTerminalTests(unittest.IsolatedAsyncioTestCase):
@@ -33,7 +36,6 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.terminal.chats = {key: CChat(key, f"Команда {key}") for key in (1, 2, 3)}
 		await self.terminal.open_chat(1)
 		self.terminal.composer.text = "Черновик"
-		self.terminal.search.text = "команда"
 		self.terminal.nHighlighted = 1
 		old = CMessage("old", 3, "Иван", "Поздняя дата", 900000)
 		new = CMessage("new", 2, "Пётр", "Ранняя дата", 1)
@@ -41,7 +43,7 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		await self.terminal.receive(new)
 		self.assertEqual(list(self.terminal.chats), [2, 3, 1])
 		self.assertEqual(self.terminal.visible_chats()[self.terminal.nHighlighted].id, 2)
-		self.assertEqual((self.terminal.chatId, self.terminal.composer.text, self.terminal.search.text), (1, "Черновик", "команда"))
+		self.assertEqual((self.terminal.chatId, self.terminal.composer.text), (1, "Черновик"))
 		# Duplicate delivery, reaction updates, own messages and history never promote.
 		await self.terminal.receive(old)
 		old.reactions = {"👍": 2}
@@ -59,10 +61,9 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.terminal.remember(3, [CMessage(f"more-{index}", 3, "Иван", "История") for index in range(2100)])
 		self.assertEqual(len(self.terminal.seenMessages), 2000)
 		self.assertEqual(len(self.terminal.messages[3]), 500)
-		# An arrival outside the current filter keeps the highlighted visible chat.
+		# Сообщение из нового чата перемещает его наверх, выделение сохраняется.
 		await self.terminal.receive(CMessage("hidden", 4, "Иван", "Другой чат"))
 		self.assertEqual(self.terminal.visible_chats()[self.terminal.nHighlighted].id, 2)
-		self.assertEqual(self.terminal.search.text, "команда")
 
 	async def test_send_requires_loaded_chat(self):
 		self.terminal.composer.text = "Не отправляй"
@@ -181,7 +182,7 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.terminal.imageViewer = MagicMock()
 		self.terminal.imageViewer.open = AsyncMock(return_value=0)
 		await self.terminal.open_image()
-		self.assertEqual(self.terminal.imageChoicesChatId, 1)
+		self.assertIs(self.terminal.imageChoices[0].attachment, first)
 		# Переход в другой чат и клик по его картинке: список пересобран,
 		# листание идёт по медиа нового чата.
 		await self.terminal.open_chat(2)
@@ -190,8 +191,29 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.terminal.imageViewer = MagicMock()
 		self.terminal.imageViewer.open = AsyncMock(return_value=0)
 		await self.terminal.open_image(other)
-		self.assertEqual(self.terminal.imageChoicesChatId, 2)
+		self.assertIs(self.terminal.imageChoices[0].attachment, other)
 		self.assertEqual([call.args[0] for call in self.terminal.imageViewer.open.call_args_list], [other])
+
+	async def test_thumbnail_click_rebuilds_choices_after_new_media_arrives(self):
+		await self.terminal.open_chat(1)
+		self.terminal.thumbnails = CThumbnailRenderer(self.terminal.app, AsyncMock())
+		self.terminal.nThumbnailWidth = 60
+		first = CImage("https://cdn.example/first.png")
+		second = CImage("https://cdn.example/second.png")
+		self.terminal.imageViewer = MagicMock()
+		self.terminal.imageViewer.open = AsyncMock(return_value=0)
+		await self.terminal.receive(CMessage("first", 1, "Иван", "Один", 1000, [first]))
+		self.terminal.show_image_picker()
+		await self.terminal.open_image()
+		self.terminal.imageViewer.open.assert_awaited_once_with(first)
+		self.terminal.imageViewer.open.reset_mock()
+		await self.terminal.receive(CMessage("second", 1, "Иван", "Два", 2000, [second]))
+		nStart = next(start for start, _, image in self.terminal.thumbnailRanges if image is second)
+		tasks = []
+		self.terminal.spawn = lambda coro: tasks.append(asyncio.create_task(coro))
+		self.assertTrue(self.terminal.click_history_image(nStart))
+		await asyncio.gather(*tasks)
+		self.terminal.imageViewer.open.assert_awaited_once_with(second, bEnlarged=True)
 
 	async def test_image_and_file_markers_share_message_click_ranges(self):
 		await self.terminal.open_chat(1)
@@ -264,24 +286,44 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.assertEqual(sUrl, "https://max.ru/docs")
 		self.assertEqual(sText[nStart:nEnd], "🔗 max.ru/docs")
 
-	async def test_footer_shows_only_f_keys_hints(self):
+	def test_bundled_go_themes_resolve_dark_and_light_styles(self):
+		names = theme_names()
+		self.assertEqual(len(names), 9)
+		self.assertEqual(names[0], "opencode")
+		self.assertEqual(set(names), {"catppuccin", "dracula", "flexoki", "gruvbox",
+			"monokai", "onedark", "opencode", "tokyonight", "tron"})
+		for name in names:
+			theme = get_theme(name)
+			self.assertIsInstance(theme, CBaseTheme)
+			self.assertEqual(len(theme.ROLES), 51)
+			for sMode in ("dark", "light"):
+				with self.subTest(theme=name, mode=sMode):
+					style = theme_style(name, sMode)
+					attrs = style.get_attrs_for_style_str("class:history")
+					self.assertRegex(attrs.bgcolor, r"^(?:[0-9a-fA-F]{6}|default)$")
+					self.assertRegex(attrs.color, r"^(?:[0-9a-fA-F]{6}|default)$")
+
+	async def test_footer_orders_f_keys_numerically_and_keeps_exit(self):
 		self.backend.chats[0].nContactId = 5
 		fragments = self.terminal.footer_fragments()
 		sText = "".join(fragment[1] for fragment in fragments)
 		self.assertIn("F2: вложения", sText)
 		self.assertIn("F8: статус", sText)
 		self.assertIn("F9: скрипты", sText)
+		self.assertIn("F7: темы", sText)
+		self.assertTrue(sText.rstrip().endswith("выход"))
+		self.assertEqual(re.findall(r"F(\d+):", sText), ["2", "3", "4", "5", "6", "7", "8", "9", "10"])
 		for sForbidden in ("Ctrl+V", "Ctrl+F", "Ctrl+Q", "Tab", "PgUp", "PgDn", "Alt+R", "↑↓"):
 			self.assertNotIn(sForbidden, sText)
 		self.assertNotIn("●", sText)
 
-	async def test_footer_buttons_have_own_fill_and_transparent_gaps(self):
+	async def test_footer_buttons_have_own_fill_and_gaps_inherit_panel_background(self):
 		fragments = self.terminal.footer_fragments()
-		# Панель без заливки: сам фрагмент-подложка прозрачен, кнопки — со своей заливкой.
+		# Промежутки наследуют фон панели, кнопки имеют свой стиль.
 		styles = [fragment[0] for fragment in fragments]
 		self.assertIn("class:footer.key", styles)
-		self.assertEqual(fragments[0], ("", " "))
-		# Между кнопками только прозрачные пробелы, разделитель «·» убран.
+		self.assertEqual(fragments[0][1], " F2: вложения ")
+		# Между кнопками только пробелы без отдельного стиля.
 		sText = "".join(fragment[1] for fragment in fragments)
 		self.assertNotIn("·", sText)
 		self.assertIn("  ", sText)
@@ -289,21 +331,22 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		oButton = next(fragment for fragment in fragments if fragment[0] == "class:footer.key")
 		self.assertEqual(oButton[1], " F2: вложения ")
 		self.assertEqual(len(oButton), 3)
-		# Каждая кнопка кликабельна и отделена прозрачным отступом.
+		# Каждая кнопка кликабельна и отделена отступом.
 		nButtons = sum(1 for fragment in fragments if len(fragment) > 2)
 		self.assertEqual(nButtons, len(FOOTER_ITEMS))
 		for nIndex, fragment in enumerate(fragments):
 			if len(fragment) > 2 and nIndex + 1 < len(fragments):
 				self.assertEqual(fragments[nIndex + 1], ("", "  "))
 
-	async def test_status_and_footer_panels_are_transparent(self):
-		oStyle = self.terminal.app.style
-		# Информационная строка над кнопками прозрачна (без заливки).
-		self.assertIn(oStyle.get_attrs_for_style_str("class:status").bgcolor, ("", None))
-		# Панель футера прозрачна, заливка только у кнопок и кружка онлайна.
-		self.assertIn(oStyle.get_attrs_for_style_str("class:footer").bgcolor, ("", None))
-		self.assertNotIn(oStyle.get_attrs_for_style_str("class:footer.key").bgcolor, ("", None))
-		self.assertNotIn(oStyle.get_attrs_for_style_str("class:footer.online").bgcolor, ("", None))
+	async def test_status_footer_and_buttons_have_tinted_backgrounds(self):
+		style = self.terminal.app.style
+		backgrounds = {name: style.get_attrs_for_style_str(f"class:{name}").bgcolor
+			for name in ("status", "footer", "footer.key", "footer.online")}
+		for color in backgrounds.values():
+			self.assertRegex(color, r"^[0-9a-f]{6}$")
+		self.assertNotEqual(backgrounds["status"], backgrounds["footer"])
+		self.assertNotEqual(backgrounds["footer.key"], backgrounds["footer"])
+		self.assertNotEqual(backgrounds["footer.online"], backgrounds["footer"])
 
 	async def test_composer_grows_with_text_up_to_half_window_and_back(self):
 		oWindow = self.terminal.composer.window
@@ -445,7 +488,7 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 			self.terminal.nScriptIndex = nIndex
 			position = self.terminal.scriptControl.get_cursor_position()
 			self.assertEqual(f"{position.x},{position.y}", sPoint)
-		for nNames, nExpected in ((0, 3), (1, 4), (5, 6), (10, 8), (20, 8)):
+		for nNames, nExpected in ((0, 4), (1, 5), (5, 7), (10, 9), (20, 10)):
 			self.terminal.scriptNames = [str(nNumber) for nNumber in range(nNames)]
 			self.assertEqual(self.terminal.script_picker_height(), nExpected)
 
@@ -1021,10 +1064,6 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.assertEqual(self.terminal.composer.text, "Для второго")
 		self.assertEqual(self.terminal.drafts[1], "")
 
-	async def test_filter_matches_names(self):
-		self.terminal.search.text = "команда"
-		self.assertEqual([chat.id for chat in self.terminal.visible_chats()], [2])
-
 	async def test_connection_loss_disables_sending_and_restore_preserves_draft(self):
 		await self.terminal.open_chat(1)
 		self.terminal.composer.text = "Мой черновик"
@@ -1054,12 +1093,274 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 
 class CScreenOutput(DummyOutput):
 	nColumns = 100
+	nRows = 30
 
 	def get_size(self):
-		return Size(rows=30, columns=self.nColumns)
+		return Size(rows=self.nRows, columns=self.nColumns)
 
 
 class CScreenTests(unittest.IsolatedAsyncioTestCase):
+	async def test_borderless_panels_and_dialogs_have_distinct_ansi256_backgrounds(self):
+		with create_pipe_input() as input, tempfile.TemporaryDirectory() as directory, \
+				patch("max_term.tui.SCRIPTS_DIR", Path(directory)):
+			(Path(directory) / "sample.sh").touch()
+			backend = CDemoBackend()
+			backend.messages[0].images = [CImage("https://cdn.example/photo.png")]
+			output = CScreenOutput()
+			output.nRows = 24
+			terminal = CTerminal(backend, "test", input=input, output=output)
+			ansi = StringIO()
+			ansiOutput = Vt100_Output(ansi, output.get_size, term="xterm-256color", enable_cpr=False)
+			task = asyncio.create_task(terminal.run())
+
+			async def wait_until(predicate):
+				for _ in range(150):
+					if predicate():
+						return
+					await asyncio.sleep(0.01)
+				self.fail("TUI did not render the expected panel")
+
+			def visible_rows():
+				screen = terminal.app.renderer._last_screen
+				return [[row[x] for x in range(output.nColumns)] for _, row in sorted(screen.data_buffer.items())]
+
+			def background(cell):
+				ansi.seek(0)
+				ansi.truncate()
+				attrs = terminal.app.style.get_attrs_for_style_str(cell.style)
+				ansiOutput.set_attributes(attrs, ColorDepth.DEPTH_8_BIT)
+				ansiOutput.flush()
+				match = re.search(r"48;5;(\d+)", ansi.getvalue())
+				self.assertIsNotNone(match, cell.style)
+				return int(match.group(1))
+
+			def panel_rows():
+				rows = visible_rows()
+				borders = set("┌┐└┘│┬┴├┤┼")
+				self.assertFalse(any(cell.char in borders for row in rows for cell in row))
+				return rows
+
+			def assert_padding(rows, sClass, bFullFrame):
+				cells = [(y, x, cell) for y, row in enumerate(rows) for x, cell in enumerate(row)
+					if sClass in cell.style.split()]
+				self.assertTrue(cells, sClass)
+				top, bottom = min(y for y, _, _ in cells), max(y for y, _, _ in cells)
+				left, right = min(x for _, x, _ in cells), max(x for _, x, _ in cells)
+				for y, x, cell in cells:
+					# Полноширинные бары (заголовок, футер) не могут иметь
+					# пустые верх/низ — содержимое занимает всю высоту строки;
+					# для них гарантируем отступы по краям строки.
+					if x in (left, right) or (bFullFrame and y in (top, bottom)):
+						self.assertEqual(cell.char, " ", (sClass, x, y))
+
+			def cell_with_background(rows, sClass):
+				style = terminal.app.style
+				sClass = "class:" + sClass
+				color = style.get_attrs_for_style_str(sClass).bgcolor
+				for row in rows:
+					for cell in row:
+						if cell.char == " " and sClass in cell.style.split():
+							if style.get_attrs_for_style_str(cell.style).bgcolor == color:
+								return cell
+				self.fail(f"No rendered blank cells with {sClass} background")
+
+			try:
+				await wait_until(lambda: 1 in terminal.ready and terminal.app.renderer._last_screen is not None)
+				rows = panel_rows()
+				primary = [background(cell_with_background(rows, name))
+					for name in ("sidebar", "history", "composer", "footer")]
+				self.assertEqual(len(set(primary)), len(primary))
+				for sClass, bFullFrame in (("sidebar", True), ("history", True), ("composer", False),
+						("footer", False)):
+					assert_padding(rows, "class:" + sClass, bFullFrame)
+				for sOpen, sClose, sState, sTitle in (
+						("\x1bOQ", "\x1bOQ", "bImagePickerOpen", "Вложения открытого чата"),
+						("\x1b[17~", "\x1b", "bFilePickerOpen", "Прикрепить изображение"),
+						("\x1b[20~", "\x1b[20~", "bScriptPickerOpen", "Скрипты")):
+					with self.subTest(dialog=sTitle):
+						nRender = terminal.app.render_counter
+						input.send_text(sOpen)
+						await wait_until(lambda: getattr(terminal, sState) and terminal.app.render_counter > nRender)
+						rows = panel_rows()
+						assert_padding(rows, "class:picker", True)
+						textRows = ["".join(cell.char for cell in row) for row in rows]
+						self.assertTrue(any(sTitle in text for text in textRows))
+						picker = background(cell_with_background(rows, "picker"))
+						self.assertNotIn(picker, primary)
+						if sState == "bFilePickerOpen":
+							nY, text = next((nY, text) for nY, text in enumerate(textRows) if sTitle in text)
+							nX = text.index(sTitle)
+							titleCell, fieldCell = rows[nY][nX], rows[nY + 1][nX]
+							self.assertIn("class:panel.title", titleCell.style.split())
+							self.assertIn("class:field", fieldCell.style.split())
+							self.assertEqual(len({background(titleCell), background(fieldCell), picker}), 3)
+						input.send_text(sClose)
+						await wait_until(lambda: not getattr(terminal, sState))
+			finally:
+				input.send_text("\x11")
+				await asyncio.wait_for(task, 2)
+
+	async def test_f10_theme_menu_scrolls_applies_and_restores_focus(self):
+		for nColumns, nRows in ((80, 24), (40, 15)):
+			with self.subTest(size=(nColumns, nRows)), create_pipe_input() as input:
+				output = CScreenOutput()
+				output.nColumns, output.nRows = nColumns, nRows
+				backend = CDemoBackend()
+				backend.history = AsyncMock(wraps=backend.history)
+				terminal = CTerminal(backend, "test", input=input, output=output)
+				task = asyncio.create_task(terminal.run())
+
+				async def wait_until(predicate):
+					for _ in range(150):
+						if predicate():
+							return
+						await asyncio.sleep(0.01)
+					self.fail("Theme menu did not reach the expected state")
+
+				def click(nX, nY):
+					input.send_text(f"\x1b[<0;{nX + 1};{nY + 1}M\x1b[<0;{nX + 1};{nY + 1}m")
+
+				def displayed_cells(sClass):
+					screen = terminal.app.renderer._last_screen
+					return [(nY, nX, cell) for nY, row in screen.data_buffer.items()
+						for nX, cell in row.items() if sClass in cell.style.split()]
+
+				def footer_button(label):
+					screen = terminal.app.renderer._last_screen
+					for nY, row in screen.data_buffer.items():
+						text = "".join(row[nX].char for nX in range(nColumns))
+						if label in text:
+							return text.index(label), nY
+					self.fail(f"No rendered footer button {label}")
+
+				try:
+					await wait_until(lambda: 1 in terminal.ready and terminal.app.renderer._last_screen is not None)
+					terminal.composer.text = "Черновик"
+					input.send_text("\t")
+					await wait_until(lambda: terminal.app.layout.has_focus(terminal.chatWindow))
+					previousHistory = backend.history.await_count
+					previousStyle = terminal.app.style.get_attrs_for_style_str("class:history").bgcolor
+					input.send_text("\x1b[18~")
+					await wait_until(lambda: terminal.bThemePickerOpen and displayed_cells("class:picker"))
+					self.assertTrue(terminal.app.layout.has_focus(terminal.themeControl))
+					self.assertEqual(len(terminal.themeNames), 9)
+					pickerCells = displayed_cells("class:picker")
+					nLeft = min(nX for _, nX, _ in pickerCells)
+					nRight = max(nX for _, nX, _ in pickerCells)
+					nTop = min(nY for nY, _, _ in pickerCells)
+					nBottom = max(nY for nY, _, _ in pickerCells)
+					for nY, nX, cell in pickerCells:
+						if nX in (nLeft, nRight) or nY in (nTop, nBottom):
+							self.assertEqual(cell.char, " ")
+					input.send_text("\x1bOS")  # F4
+					if nColumns == 80:
+						click(*footer_button("[X]"))
+					input.send_text("\x1b[6~" * 4 + "\x1b[A")
+					await wait_until(lambda: terminal.nThemeIndex == 7)
+					themeInfo = terminal.app.layout.current_window.render_info
+					await wait_until(lambda: (7, 2) in terminal.app.layout.current_window.render_info._rowcol_to_yx)
+					self.assertEqual(themeInfo.window_height, len(terminal.themeNames))
+					self.assertEqual(backend.history.await_count, previousHistory)
+					self.assertEqual(terminal.composer.text, "Черновик")
+					input.send_text("\x1b[B\r")
+					await wait_until(lambda: not terminal.bThemePickerOpen and terminal.sTheme == terminal.themeNames[-1])
+					self.assertTrue(terminal.app.layout.has_focus(terminal.chatWindow))
+					self.assertNotEqual(terminal.app.style.get_attrs_for_style_str("class:history").bgcolor, previousStyle)
+
+					click(*footer_button("F7: темы"))
+					await wait_until(lambda: terminal.bThemePickerOpen and terminal.app.layout.current_window.render_info is not None)
+					input.send_text("\x1b[5~" * 4)
+					await wait_until(lambda: (1, 2) in terminal.app.layout.current_window.render_info._rowcol_to_yx)
+					nY, nX = terminal.app.layout.current_window.render_info._rowcol_to_yx[1, 2]
+					click(nX, nY)
+					await wait_until(lambda: not terminal.bThemePickerOpen and terminal.sTheme == terminal.themeNames[1])
+					self.assertTrue(terminal.app.layout.has_focus(terminal.chatWindow))
+					input.send_text("\x1b[18~\x1b[B")
+					await wait_until(lambda: terminal.bThemePickerOpen and terminal.nThemeIndex == 2)
+					input.send_text("\x1b")
+					await wait_until(lambda: not terminal.bThemePickerOpen)
+					self.assertEqual(terminal.sTheme, terminal.themeNames[1])
+					self.assertTrue(terminal.app.layout.has_focus(terminal.chatWindow))
+					self.assertEqual(terminal.composer.text, "Черновик")
+				finally:
+					input.send_text("\x11")
+					await asyncio.wait_for(task, 2)
+
+	async def test_ctrl_q_and_footer_exit_button_at_80_columns(self):
+		for bMouse in (False, True):
+			with self.subTest(mouse=bMouse), create_pipe_input() as input:
+				output = CScreenOutput()
+				output.nColumns = 80
+				output.nRows = 24
+				terminal = CTerminal(CDemoBackend(), "test", input=input, output=output)
+				task = asyncio.create_task(terminal.run())
+				try:
+					for _ in range(150):
+						if 1 in terminal.ready and terminal.app.renderer._last_screen is not None:
+							break
+						await asyncio.sleep(0.01)
+					self.assertIn(1, terminal.ready)
+					# Первый кадр может не успеть разложить переносившийся футер:
+					# ждём, пока последняя кнопка («F10: выход») появится на экране.
+					sExitLabel = FOOTER_ITEMS[-1][0]
+					for _ in range(150):
+						screen = terminal.app.renderer._last_screen
+						rows = {nY: "".join(row[nX].char for nX in range(output.nColumns))
+							for nY, row in screen.data_buffer.items()}
+						if any(sExitLabel in sRow for sRow in rows.values()):
+							break
+						await asyncio.sleep(0.01)
+					else:
+						self.fail("Footer exit button never appeared")
+					for sLabel, _ in FOOTER_ITEMS:
+						self.assertIn(sLabel, "\n".join(rows.values()))
+					if bMouse:
+						nY, sRow = next((nY, sRow) for nY, sRow in rows.items() if sExitLabel in sRow)
+						nX = sRow.index(sExitLabel)
+						input.send_text(f"\x1b[<0;{nX + 1};{nY + 1}M\x1b[<0;{nX + 1};{nY + 1}m")
+					else:
+						input.send_text("\x11")
+					await asyncio.wait_for(asyncio.shield(task), 2)
+				finally:
+					if not task.done():
+						input.send_text("\x11")
+						await asyncio.wait_for(task, 2)
+
+	async def test_f9_script_menu_hides_kitty_thumbnails_until_close(self):
+		with create_pipe_input() as input, tempfile.TemporaryDirectory() as directory, 				patch("max_term.tui.SCRIPTS_DIR", Path(directory)):
+			(Path(directory) / "sample.sh").touch()
+			output = CScreenOutput()
+			backend = CDemoBackend()
+			image = CImage("https://cdn.example/preview.png")
+			backend.messages = [CMessage("photo", 1, "Иван", "Фото", 1000, [image])]
+			terminal = CTerminal(backend, "test", input=input, output=output)
+			terminal.thumbnails = CThumbnailRenderer(terminal.app, AsyncMock())
+			terminal.thumbnails.images[image.url] = (17, "", 16, 16)
+			task = asyncio.create_task(terminal.run())
+
+			async def wait_until(predicate):
+				for _ in range(150):
+					if predicate():
+						return
+					await asyncio.sleep(0.01)
+				self.fail("F9 did not produce the expected thumbnail state")
+
+			try:
+				await wait_until(lambda: terminal.thumbnails.displayed == {17})
+				nRender = terminal.app.render_counter
+				input.send_text("\x1b[20~")
+				await wait_until(lambda: terminal.bScriptPickerOpen and terminal.app.render_counter > nRender)
+				self.assertFalse(terminal.thumbnails.displayed)
+				nRender = terminal.app.render_counter
+				terminal.set_status("Обновление при открытом меню")
+				await wait_until(lambda: terminal.app.render_counter > nRender)
+				self.assertFalse(terminal.thumbnails.displayed)
+				input.send_text("\x1b[20~")
+				await wait_until(lambda: not terminal.bScriptPickerOpen and terminal.thumbnails.displayed == {17})
+			finally:
+				input.send_text("\x11")
+				await asyncio.wait_for(task, 2)
+
 	async def test_history_focus_enter_cr_lf_sends_draft_and_returns_to_composer(self):
 		with create_pipe_input() as input:
 			backend = CDemoBackend()
@@ -1090,10 +1391,10 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 				await wait_until(lambda: backend.send.await_count == 3 and not terminal.bSending)
 				self.assertEqual(backend.messages[-1].text, "Первая\nВторая")
 				terminal.composer.text = "Черновик"
-				input.send_text("\x06")
-				await wait_until(lambda: terminal.app.layout.has_focus(terminal.search))
-				input.send_text("\r")
+				input.send_text("\t")
 				await wait_until(lambda: terminal.app.layout.has_focus(terminal.chatWindow))
+				input.send_text("\r")
+				await wait_until(lambda: terminal.chatId == 1 and 1 in terminal.ready)
 				self.assertEqual(backend.send.await_count, 3)
 				self.assertEqual(terminal.composer.text, "Черновик")
 				input.send_text("\x1b[B\r")
@@ -1128,7 +1429,7 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 				self.assertFalse(terminal.bFilePickerOpen)
 				self.assertTrue(terminal.app.layout.has_focus(terminal.composer))
 				backend.send.assert_not_awaited()
-				input.send_text("\x1b[18~")
+				input.send_text("\x1bOP")
 				await wait_until(lambda: not terminal.attachmentDrafts[1])
 				input.send_text("\x16")
 				await wait_until(lambda: len(terminal.attachmentDrafts[1]) == 1)
@@ -1223,24 +1524,20 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 				await wait_until(lambda: 1 in terminal.ready and terminal.history.window.render_info is not None)
 				nHeight = terminal.history.window.render_info.window_height
 				terminal.composer.text = "Черновик"
-				self.assertIn(" MAX Term", screen_text().splitlines()[0])
+				self.assertEqual(screen_text().splitlines()[0].strip(), "")
 				self.assertIn("F2: вложения", screen_text())
-				terminal.search.text = "Избранное"
 				historyFrame = terminal.rightPane.children[0]
 				for nMode, bVisible in ((1, False), (2, False), (0, True)) * 2:
 					nRender = terminal.app.render_counter
 					input.send_text("\x1bOR")
 					await wait_until(lambda: terminal.nLayoutMode == nMode and terminal.bChromeVisible == bVisible and terminal.app.render_counter > nRender)
-					self.assertEqual(terminal.history.window.render_info.window_height, nHeight if bVisible else nHeight + (5 if nMode == 2 else 3))
-					self.assertEqual("Сообщение · Enter" in screen_text(), nMode != 2)
+					self.assertEqual(terminal.history.window.render_info.window_height, nHeight if bVisible else nHeight + (4 if nMode == 2 else 3))
+					self.assertEqual("Сообщение" in screen_text(), nMode != 2)
+					self.assertEqual("Enter: отправить" in screen_text(), nMode != 2)
 					self.assertEqual("Чаты" in screen_text(), nMode != 2)
 					self.assertIn(terminal.chat_title(), screen_text())
 					self.assertIs(terminal.rightPane.children[0], historyFrame)
-					searchY = terminal.search.window.render_info._rowcol_to_yx[0, 0][0]
-					chatY = terminal.chatWindow.render_info._rowcol_to_yx[0, 0][0]
-					self.assertGreater(searchY, chatY)
-					self.assertEqual(terminal.search.text, "Избранное")
-					self.assertEqual(" MAX Term" in screen_text().splitlines()[0], bVisible)
+					self.assertNotIn("MAX Term", screen_text().splitlines()[0])
 					self.assertEqual("F2: вложения" in screen_text(), bVisible)
 					self.assertEqual("Готово · Enter" in screen_text(), bVisible)
 					self.assertEqual(terminal.composer.text, "Черновик")
@@ -1294,21 +1591,24 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 					await asyncio.sleep(0.01)
 				self.fail("Sidebar did not reach expected state")
 			async def click_title(sTitle):
-				await wait_until(lambda: sTitle in "".join(terminal.app.renderer._last_screen.data_buffer[1][nX].char for nX in range(100)))
+				def find_title():
+					screen = terminal.app.renderer._last_screen
+					if screen is None:
+						return None
+					for nY, row in screen.data_buffer.items():
+						sRow = "".join(row[nX].char for nX in range(100))
+						if sTitle in sRow:
+							return nY, sRow.index(sTitle)
+					return None
+				await wait_until(lambda: find_title() is not None)
 				nRender = terminal.app.render_counter
-				screen = terminal.app.renderer._last_screen
-				row = screen.data_buffer[1]
-				sRow = "".join(row[nX].char for nX in range(100))
-				nX = sRow.index(sTitle) + 1
-				input.send_text(f"\x1b[<0;{nX};2M\x1b[<0;{nX};2m")
+				nY, nX = find_title()
+				input.send_text(f"\x1b[<0;{nX + 1};{nY + 1}M\x1b[<0;{nX + 1};{nY + 1}m")
 				await wait_until(lambda: terminal.app.render_counter > nRender)
 			try:
 				await wait_until(lambda: 1 in terminal.ready and terminal.history.window.render_info is not None)
 				terminal.composer.text = "Черновик"
-				terminal.search.text = "Избранное"
-				terminal.app.layout.focus(terminal.search)
-				terminal.app.invalidate()
-				for sKey, control in ((None, terminal.composer), ("\t", terminal.chatWindow), ("\x06", terminal.search)):
+				for sKey, control in ((None, terminal.composer), ("\t", terminal.chatWindow)):
 					await click_title(terminal.chat_title() if sKey is None else "Чаты")
 					self.assertFalse(terminal.bChatsVisible)
 					self.assertTrue(terminal.app.layout.has_focus(terminal.composer))
@@ -1325,7 +1625,6 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 					self.assertLess(terminal.history.window.render_info.window_width, 80)
 					self.assertEqual(terminal.chatId, 1)
 					self.assertEqual(terminal.composer.text, "Черновик")
-					self.assertEqual(terminal.search.text, "Избранное")
 				backend.history.assert_awaited_once()
 			finally:
 				input.send_text("\x11")
@@ -1369,7 +1668,7 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 	async def test_mouse_click_opens_wrapped_image_marker_after_scrolling(self):
 		with create_pipe_input() as input:
 			backend = CDemoBackend()
-			first, second = CImage("https://cdn.example/first.png"), CImage("https://cdn.example/second.png")
+			first, second = CImage("https://cdn.example/shared.png"), CImage("https://cdn.example/shared.png")
 			backend.messages = [CMessage(str(nIndex), 1, "Иван", f"Сообщение {nIndex}", nIndex * 1000) for nIndex in range(1, 31)]
 			backend.messages.append(CMessage("photo", 1, "Иван", "Подпись\n" + "🌏 длинный текст " * 10, 31000, [first, second]))
 			terminal = CTerminal(backend, "test", input=input, output=CScreenOutput())
@@ -1391,7 +1690,8 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 				nY, nX = terminal.history.window.render_info._rowcol_to_yx[nRow, nColumn]
 				input.send_text(f"\x1b[<0;{nX + 1};{nY + 1}M\x1b[<0;{nX + 1};{nY + 1}m")
 				await wait_until(lambda: terminal.imageViewer.open.await_count == 1)
-				terminal.imageViewer.open.assert_awaited_once_with(second)
+				terminal.imageViewer.open.assert_awaited_once_with(second, bEnlarged=True)
+				self.assertIs(terminal.imageViewer.open.await_args.args[0], second)
 				self.assertEqual(terminal.composer.text, "Черновик")
 				self.assertFalse(terminal.bImagePickerOpen)
 			finally:
@@ -1495,7 +1795,7 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 				self.fail("UI did not reach expected state")
 			try:
 				await wait_until(lambda: 1 in terminal.ready and terminal.chatWindow.render_info is not None)
-				self.assertTrue(16 <= terminal.chatWindow.render_info.window_width <= 22)
+				self.assertTrue(16 <= terminal.chatWindow.render_info.window_width + 2 <= 22)
 				for nColumns in (80, 120):
 					output.nColumns = nColumns
 					terminal.app.invalidate()

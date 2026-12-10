@@ -146,10 +146,61 @@ class CImageTests(unittest.IsolatedAsyncioTestCase):
 		with patch("max_term.images.shutil.which", return_value="/usr/bin/kitten"), \
 				patch("max_term.images.asyncio.create_subprocess_exec", new=AsyncMock(return_value=process)) as spawn:
 			self.assertEqual(await self.viewer.launch(pImage), 0)
-		args = spawn.await_args.args
+			self.assertEqual(await self.viewer.launch(pImage, bEnlarged=True), 0)
+		args = spawn.await_args_list[0].args
 		self.assertEqual(args[:7], ("kitten", "@", "launch", "--wait-for-child-to-exit", "--type=overlay", "--cwd=current", sys.executable))
 		self.assertNotIn("--keep-focus", args)
 		self.assertEqual(args[7:], ("-m", "max_term.image_preview", str(pImage.resolve())))
+		self.assertEqual(spawn.await_args_list[1].args, args + ("--enlarged",))
+
+	@unittest.skipUnless(shutil.which("convert"), "ImageMagick not installed")
+	async def test_click_enlarges_small_photo_and_preserves_original_for_picker(self):
+		pImage = Path(self.viewer.directory.name) / "small.png"
+		nCode, _, _ = await self.viewer.run_process("convert", "-size", "20x10", "xc:skyblue", str(pImage))
+		self.assertEqual(nCode, 0)
+		data = pImage.read_bytes()
+		image = CImage(self.image.url, localPath=str(pImage))
+		previewPaths = []
+
+		async def launch(path, *, bEnlarged=False):
+			previewPaths.append(path)
+			self.assertEqual(struct.unpack(">II", path.read_bytes()[16:24]), (24, 12) if bEnlarged else (20, 10))
+			return 0
+
+		with patch("max_term.images.shutil.which", return_value="/usr/bin/helper"), \
+				patch.object(self.viewer, "launch", side_effect=launch):
+			await self.viewer.open(image)
+			await self.viewer.open(image, bEnlarged=True)
+		self.assertEqual(previewPaths[0], pImage)
+		self.assertNotEqual(previewPaths[1], pImage)
+		self.assertFalse(previewPaths[1].parent.exists())
+		self.assertEqual(pImage.read_bytes(), data)
+
+	async def test_enlarged_preview_falls_back_when_convert_is_missing_or_fails(self):
+		pImage = Path(self.viewer.directory.name) / "original.png"
+		pImage.write_bytes(PNG)
+		image = CImage(self.image.url, localPath=str(pImage))
+		for bHasConvert in (False, True):
+			with self.subTest(convert=bHasConvert), \
+					patch("max_term.images.shutil.which", side_effect=lambda tool: "/bin/" + tool if tool == "kitten" or bHasConvert else None):
+				self.viewer.run_process = AsyncMock(return_value=(1, b"", b"convert failed"))
+				self.viewer.launch = AsyncMock(return_value=0)
+				await self.viewer.open(image, bEnlarged=True)
+				self.viewer.launch.assert_awaited_once_with(pImage, bEnlarged=True)
+				self.assertEqual(self.viewer.run_process.await_count, int(bHasConvert))
+				self.assertEqual(list(pImage.parent.iterdir()), [pImage])
+
+	async def test_enlarged_preview_preserves_gif_animation(self):
+		pImage = Path(self.viewer.directory.name) / "animation.gif"
+		pImage.write_bytes(base64.b64decode("R0lGODlhAQABAPAAAP8AAAAAACH5BAAIAAAAIf8LTkVUU0NBUEUyLjADAQAAACwAAAAA"
+			"AQABAAACAkQBACH5BAAIAAAALAAAAAABAAEAgAAA/wAAAAICRAEAOw=="))
+		image = CImage(self.image.url, localPath=str(pImage))
+		self.viewer.run_process = AsyncMock()
+		self.viewer.launch = AsyncMock(return_value=0)
+		with patch("max_term.images.shutil.which", return_value="/usr/bin/helper"):
+			await self.viewer.open(image, bEnlarged=True)
+		self.viewer.run_process.assert_not_awaited()
+		self.viewer.launch.assert_awaited_once_with(pImage, bEnlarged=True)
 
 	async def test_video_download_and_player_launch(self):
 		context, session = self.session_mock([b"\x00\x00\x00\x18ftypmp42", b"video-data"], 20)
@@ -228,13 +279,14 @@ class CImageTests(unittest.IsolatedAsyncioTestCase):
 		pVideo.write_bytes(b"data")
 		self.viewer.run_process = AsyncMock(side_effect=[
 			(0, b"kitty\n", b""),  # mpv --vo=help
-			(0, b"", b"")])  # kitten @ launch
+			(0, b"", b""), (0, b"", b"")])  # kitten @ launch
 		with patch.dict("max_term.images.os.environ", {"KITTY_WINDOW_ID": "7", "KITTY_LISTEN_ON": "unix:/tmp/kitty-test"}), \
 				patch("max_term.images.shutil.which", side_effect=lambda tool: "/usr/bin/" + tool if tool in ("mpv", "kitten") else None), \
 				patch("max_term.images.asyncio.create_subprocess_exec", new=AsyncMock()) as spawn:
 			sWhere = await self.viewer.play_video(pVideo)
+			self.assertEqual(await self.viewer.play_video(pVideo, bEnlarged=True), sWhere)
 		self.assertEqual(sWhere, "в kitty-оверлее (mpv)")
-		self.assertEqual(self.viewer.run_process.await_count, 2)
+		self.assertEqual(self.viewer.run_process.await_count, 3)
 		self.assertEqual(self.viewer.run_process.await_args_list[0].args, ("mpv", "--vo=help"))
 		args = self.viewer.run_process.await_args_list[1].args
 		self.assertEqual(args[0], "kitten")
@@ -242,7 +294,10 @@ class CImageTests(unittest.IsolatedAsyncioTestCase):
 		self.assertIn("--", args)
 		self.assertIn("mpv", args)
 		self.assertIn("--vo=kitty", args)
-		self.assertIn("--video-scale=0.5", args)
+		enlarged = self.viewer.run_process.await_args_list[2].args
+		for sAxis in ("x", "y"):
+			self.assertIn(f"--video-scale-{sAxis}=0.5", args)
+			self.assertIn(f"--video-scale-{sAxis}=0.6", enlarged)
 		self.assertIn(str(pVideo.resolve()), args)
 		spawn.assert_not_awaited()
 

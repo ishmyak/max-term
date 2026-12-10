@@ -1,0 +1,14 @@
+Исходники тем OpenCode (Go), импортированы для аудита и конвертации.
+
+Репозиторий: https://github.com/opencode-ai/opencode
+Путь: internal/tui/theme/
+Коммит: 73ee493265acf15fcd8caab2bc8cd3bd375b63cb (2025-09-18)
+Лицензия: MIT (см. https://github.com/opencode-ai/opencode/blob/HEAD/LICENSE)
+
+Файлы: catppuccin, dracula, flexoki, gruvbox, manager, monokai,
+onedark, opencode, theme, theme_test, tokyonight, tron (.go)
+
+Примечание: файлы импортированы байт-в-байт из коммита выше, кроме
+нормализации пробелов — удалены концевые пробелы строк и лишние пустые
+строки в конце файлов (для git diff --check). Код и значения цветов
+не менялись.

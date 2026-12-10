@@ -250,7 +250,7 @@ class CImageViewer:
 				self._videoKittyVo = not nCode and b"kitty" in stdout
 		return self._videoKittyVo
 
-	async def play_video(self, pVideo):
+	async def play_video(self, pVideo, *, bEnlarged=False):
 		pVideo = Path(pVideo).resolve(strict=True)
 		if not pVideo.is_file():
 			raise ValueError("Файл видео не найден.")
@@ -259,10 +259,11 @@ class CImageViewer:
 		# а сам чат не перекрывается.
 		if (shutil.which("kitten") and os.environ.get("KITTY_WINDOW_ID", "").isdigit()
 				and os.environ.get("KITTY_LISTEN_ON") and await self._mpv_supports_kitty()):
-			# --video-scale=0.5: mpv вписывает видео в окно терминала, а
-			# масштаб ограничивает попап половиной экрана (пропорционально).
+			# Ограничиваем размер видео относительно окна терминала.
+			sScale = "0.6" if bEnlarged else "0.5"
 			args = ["kitten", "@", "launch", "--type=overlay", "--cwd=current", "--",
-				"mpv", "--vo=kitty", "--video-scale=0.5", "--really-quiet", str(pVideo)]
+				"mpv", "--vo=kitty", "--video-scale-x=" + sScale, "--video-scale-y=" + sScale,
+				"--really-quiet", str(pVideo)]
 			try:
 				nCode, _, stderr = await self.run_process(*args)
 			except asyncio.TimeoutError as error:
@@ -295,12 +296,12 @@ class CImageViewer:
 			pass
 		raise RuntimeError(f"Видеоплеер завершился сразу после запуска (код {process.returncode}).{(' ' + sError) if sError else ''}")
 
-	async def open_video(self, sUrl, image):
+	async def open_video(self, sUrl, image, *, bEnlarged=False):
 		pVideo = Path(self.directory.name) / (hashlib.sha256(sUrl.encode()).hexdigest() + ".mp4")
 		await self.download_video(sUrl, pVideo)
-		return await self.play_video(pVideo)
+		return await self.play_video(pVideo, bEnlarged=bEnlarged)
 
-	async def launch(self, pImage):
+	async def launch(self, pImage, *, bEnlarged=False):
 		pImage = Path(pImage).resolve(strict=True)
 		if not pImage.is_file():
 			raise ValueError("Файл изображения не найден.")
@@ -314,6 +315,8 @@ class CImageViewer:
 		if get_log_path():
 			args.extend(["--env", "MAX_TERM_LOG_DIR=" + str(get_log_path().parent)])
 		args.extend([sys.executable, "-m", "max_term.image_preview", str(pImage)])
+		if bEnlarged:
+			args.append("--enlarged")
 		process = await asyncio.create_subprocess_exec(*args,
 			stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
 		try:
@@ -344,11 +347,39 @@ class CImageViewer:
 			raise RuntimeError("kitty не смог открыть изображение поверх чата.")
 		return nCode
 
-	async def open(self, image):
+	async def open(self, image, *, bEnlarged=False):
 		if not shutil.which("kitten"):
 			raise RuntimeError("Не найден kitten. Просмотр картинок требует терминал kitty.")
+		pImage = await self.prepare(image)
+		if bEnlarged and shutil.which("convert"):
+			with tempfile.TemporaryDirectory(dir=self.directory.name) as directory:
+				pEnlarged = Path(directory) / "preview.png"
+				if await self.enlarge_image(pImage, pEnlarged):
+					return await self.launch(pEnlarged, bEnlarged=True)
 		# Код выхода оверлея: 0 — закрыто, 1 — листать влево, 2 — вправо.
-		return await self.launch(await self.prepare(image))
+		return await self.launch(pImage, bEnlarged=bEnlarged)
+
+	async def enlarge_image(self, pImage, pEnlarged):
+		try:
+			with pImage.open("rb") as stream:
+				header = stream.read(32)
+				sFormat = image_format(header)
+				# APNG и анимированный WebP передаём Kitty без перекодирования.
+				if sFormat == "png":
+					rest = stream.read(MAX_PREVIEW + 1)
+					if len(rest) > MAX_PREVIEW or b"acTL" in header + rest:
+						return False
+				elif sFormat == "webp":
+					if len(header) < 21 or (header[12:16] == b"VP8X" and header[20] & 2):
+						return False
+				elif sFormat not in ("jpeg", "bmp"):
+					return False
+			nCode, _, _ = await self.run_process("convert", "-limit", "memory", "128MiB",
+				"-limit", "map", "256MiB", "-limit", "disk", "128MiB",
+				f"{sFormat}:{pImage}", "-auto-orient", "-resize", "120%", "-strip", str(pEnlarged))
+			return nCode == 0 and 0 < pEnlarged.stat().st_size <= MAX_PREVIEW
+		except (OSError, asyncio.TimeoutError):
+			return False
 
 	def close(self):
 		self.directory.cleanup()

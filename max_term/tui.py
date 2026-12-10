@@ -28,23 +28,28 @@ SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 SCRIPT_TIMEOUT_SECONDS = 30
 # Меню скриптов: две колонки, ширина по колонкам + запас, но в пределах,
 # чтобы короткий список не растягивал оверлей на весь терминал.
-SCRIPT_PICKER_HINT = " ↑↓←→: выбор · Enter: запуск · Esc: закрыть"
+SCRIPT_PICKER_HINT = "↑↓←→: выбор · Enter: запуск · Esc: закрыть"
 SCRIPT_PICKER_MIN_WIDTH = 30
 SCRIPT_PICKER_MAX_WIDTH = 52
 SCRIPT_PICKER_PADDING = 4
 SCRIPT_PICKER_COLUMN_GAP = 3
-SCRIPT_PICKER_HEIGHT = 8
+SCRIPT_PICKER_HEIGHT = 10
+THEME_MODES = {"dark": "Тёмная", "light": "Светлая"}
+# Имя файла в каталоге состояний (--state-dir): последняя выбранная тема и режим.
+THEME_CONFIG_NAME = "theme.conf"
 
-# Единый список подсказок футера: только F-клавиши; каждый элемент кликабелен
+# Единый список подсказок футера; каждый элемент кликабелен
 # мышью (действие то же, что у клавиши — см. footer_click).
 FOOTER_ITEMS = [
 	("F2: вложения", "attachments"),
 	("F3: панели", "panels"),
-	("F6: файл", "file"),
 	("F4: 100 сообщений", "history"),
 	("F5: обновить", "refresh"),
+	("F6: файл", "file"),
+	("F7: темы", "themes"),
 	("F8: статус", "online"),
 	("F9: скрипты", "scripts"),
+	("F10: выход", "exit"),
 ]
 
 from prompt_toolkit.application import Application
@@ -55,20 +60,22 @@ from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition, has_focus
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.bindings.scroll import scroll_page_down, scroll_page_up
-from prompt_toolkit.layout import ConditionalContainer, DynamicContainer, Dimension, Float, FloatContainer, HSplit, Layout, VSplit, Window
+from prompt_toolkit.layout import ConditionalContainer, Dimension, Float, FloatContainer, HSplit, Layout, VSplit, Window
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
+from prompt_toolkit.layout.layout import walk
 from prompt_toolkit.layout.margins import Margin
 from prompt_toolkit.mouse_events import MouseButton, MouseEventType
 from prompt_toolkit.patch_stdout import patch_stdout
 from prompt_toolkit.output.vt100 import Vt100_Output
-from prompt_toolkit.styles import Style
+from prompt_toolkit.styles import DynamicStyle, Style, merge_styles
 from prompt_toolkit.layout.processors import Processor, Transformation
-from prompt_toolkit.widgets import Frame, TextArea
+from prompt_toolkit.widgets import TextArea
 
 from .history_render import build_history
 from .model import CChat, file_marker, format_message, safe_text, REACTIONS, reaction_key
 from .outgoing import CClipboard, COutgoingImages
 from .logging_setup import get_log_path, get_error_revision
+from .themes import DEFAULT_THEME, theme_names, theme_style
 from .thumbnails import CThumbnailRenderer, THUMBNAIL_COLUMNS, THUMBNAIL_INDENT
 
 
@@ -104,7 +111,7 @@ class CTransparentScrollbar(Margin):
 		nThumb = min(height, max(1, height * height // max(1, nTotal)))
 		nTop = min(height - nThumb, (height - nThumb) * nAbove // max(1, nTotal - height))
 		return [("class:scrollbar.thumb" if nTop <= nRow < nTop + nThumb else "class:scrollbar.track",
-			("┃" if nTop <= nRow < nTop + nThumb else "│") + "\n") for nRow in range(height)]
+			" \n") for nRow in range(height)]
 
 
 class CReactionProcessor(Processor):
@@ -174,9 +181,9 @@ class CImageHistoryControl(BufferControl):
 
 
 class CTerminal:
-	def __init__(self, backend, sMode, input=None, output=None, sImageProxy=None, sImageCaFile=None):
+	def __init__(self, backend, sMode, input=None, output=None, sImageProxy=None, sImageCaFile=None, sStateDir=None):
 		self.backend = backend
-		self.sMode = sMode
+		self.sStateDir = sStateDir
 		self.screenSize = None
 		self.bChatsVisible = True
 		self.bChromeVisible = True
@@ -206,6 +213,16 @@ class CTerminal:
 		self.bImagePickerOpen = False
 		self.bFilePickerOpen = False
 		self.bScriptPickerOpen = False
+		self.bThemePickerOpen = False
+		self.themeNames = theme_names()
+		self.nThemeIndex = 0
+		self.sTheme, self.sThemeMode = self.load_theme_config()
+		self.sThemeModeDraft = self.sThemeMode
+		try:
+			self.themeStyle = theme_style(self.sTheme, self.sThemeMode)
+		except (OSError, ValueError):
+			self.themeStyle = None
+		self.themePreviousWindow = None
 		self.scriptNames = []
 		self.nScriptIndex = 0
 		self.bEmojiPickerOpen = False
@@ -216,7 +233,6 @@ class CTerminal:
 		self.bOpeningImage = False
 		self.nImageIndex = 0
 		self.imageChoices = []
-		self.imageChoicesChatId = None
 		self.imageRanges = []
 		self.fileRanges = []
 		self.reactionRanges = []
@@ -238,8 +254,6 @@ class CTerminal:
 		self.sImageProxy = sImageProxy
 		self.sImageCaFile = sImageCaFile
 		self.sStatus = "Загрузка чатов…"
-		self.search = TextArea(height=1, multiline=False, prompt="Поиск: ")
-		self.search.buffer.on_text_changed += self.filter_changed
 		self.composer = TextArea(
 			# Поле ввода растёт по мере набора (preferred из числа строк контента)
 			# вплоть до половины высоты окна; после отправки буфер очищается и
@@ -250,7 +264,8 @@ class CTerminal:
 			height=lambda: Dimension(min=2, max=max(2, self.app.output.get_size().rows // 2)),
 			dont_extend_height=True, multiline=True, wrap_lines=True, focus_on_click=True)
 		self.composer.buffer.on_text_changed += self.composer_text_changed
-		self.filePath = TextArea(height=1, multiline=False, prompt="Файл: ", completer=PathCompleter(expanduser=True))
+		self.filePath = TextArea(height=1, multiline=False, prompt="Файл: ",
+			completer=PathCompleter(expanduser=True), style="class:field")
 		self.history = TextArea(read_only=True, scrollbar=True, wrap_lines=True, focusable=True)
 		self.history.control = CImageHistoryControl(self.history.buffer, self.click_history, CReactionProcessor(self), self.scroll_history)
 		self.history.window.content = self.history.control
@@ -258,85 +273,160 @@ class CTerminal:
 		self.chatControl = FormattedTextControl(self.chat_fragments, focusable=True, get_cursor_position=lambda: Point(0, self.nHighlighted))
 		self.chatWindow = Window(self.chatControl, wrap_lines=False, ignore_content_width=True)
 		self.imageControl = FormattedTextControl(self.image_fragments, focusable=True, get_cursor_position=lambda: Point(0, self.nImageIndex))
-		imagePicker = Frame(HSplit([
-			Window(FormattedTextControl(" ↑↓: выбрать · Enter: открыть в kitty · Esc: закрыть"), height=1),
-			Window(self.imageControl, wrap_lines=False, ignore_content_width=True),
-		]), title="Вложения открытого чата", style="class:image-picker")
-		filePicker = Frame(HSplit([
-			self.filePath,
-			Window(FormattedTextControl(" Enter: прикрепить · Tab: дополнить путь · Esc: отмена"), height=1),
-			Window(FormattedTextControl(lambda: single_line(self.sStatus)), height=1),
-		]), title="Прикрепить изображение", style="class:image-picker", modal=True)
-		chatBody = HSplit([self.chatWindow, Window(height=1, char="─"), self.search])
-		chatFrame = Frame(chatBody, title=[("", "Чаты", self.hide_chats)])
+		imagePicker = HSplit([
+			Window(height=1),
+			VSplit([
+				Window(width=1),
+				HSplit([
+					Window(FormattedTextControl("Вложения открытого чата"), height=1, style="class:panel.title"),
+					Window(FormattedTextControl("↑↓: выбрать · Enter: открыть в kitty · Esc: закрыть"), height=1),
+					Window(self.imageControl, wrap_lines=False, ignore_content_width=True),
+				]),
+				Window(width=1),
+			]),
+			Window(height=1),
+		], style="class:picker")
+		filePicker = HSplit([
+			Window(height=1),
+			VSplit([
+				Window(width=1),
+				HSplit([
+					Window(FormattedTextControl("Прикрепить изображение"), height=1, style="class:panel.title"),
+					self.filePath,
+					Window(FormattedTextControl("Enter: прикрепить · Tab: дополнить путь · Esc: отмена"), height=1),
+					Window(FormattedTextControl(lambda: single_line(self.sStatus)), height=1),
+				]),
+				Window(width=1),
+			]),
+			Window(height=1),
+		], style="class:picker", modal=True)
 		self.emojiControl = FormattedTextControl(self.emoji_fragments)
 		self.emojiWindow = Window(self.emojiControl, height=1, wrap_lines=False)
 		self.scriptControl = FormattedTextControl(self.script_fragments, focusable=True,
 			get_cursor_position=lambda: Point(self.nScriptIndex % 2, self.nScriptIndex // 2))
-		scriptPicker = Frame(HSplit([
-			Window(FormattedTextControl(SCRIPT_PICKER_HINT), height=1),
-			Window(self.scriptControl, wrap_lines=False, ignore_content_width=True),
-		]), title="Скрипты", style="class:image-picker")
-		composerBody = HSplit([
-			ConditionalContainer(Window(FormattedTextControl(self.reply_banner_text), height=1, style="class:reply.banner"),
-				filter=Condition(lambda: self.replyTarget is not None)),
-			self.composer,
-			self.emojiWindow,
-		])
-		composerFrame = Frame(composerBody, title="Сообщение · Enter: отправить · Alt+Enter: новая строка")
-		self.leftPane = HSplit([DynamicContainer(lambda: chatBody if self.nLayoutMode == 2 else chatFrame)], width=Dimension(weight=1))
+		scriptPicker = HSplit([
+			Window(height=1),
+			VSplit([
+				Window(width=1),
+				HSplit([
+					Window(FormattedTextControl("Скрипты"), height=1, style="class:panel.title"),
+					Window(FormattedTextControl(SCRIPT_PICKER_HINT), height=1),
+					Window(self.scriptControl, wrap_lines=False, ignore_content_width=True),
+				]),
+				Window(width=1),
+			]),
+			Window(height=1),
+		], style="class:picker")
+		self.themeControl = FormattedTextControl(self.theme_fragments, focusable=True,
+			get_cursor_position=lambda: Point(0, self.nThemeIndex))
+		# Рамка из пустых строк/колонок вокруг содержимого: безрамочный диалог
+		# не прилипает к краям экрана.
+		themePicker = HSplit([
+			Window(height=1),
+			VSplit([
+				Window(width=1),
+				HSplit([
+					Window(FormattedTextControl("Темы OpenCode"), height=1, style="class:panel.title"),
+					Window(FormattedTextControl(self.theme_mode_fragments), height=1),
+					Window(FormattedTextControl("↑↓: тема · ←→: режим · Enter: применить"), height=1),
+					Window(self.themeControl, wrap_lines=False, ignore_content_width=True),
+				]),
+				Window(width=1),
+			]),
+			Window(height=1),
+		], style="class:picker", modal=True)
+		composerPanel = HSplit([
+			# Верхней рамки нет: заголовок «Сообщение ────…» прижат к верхнему
+			# краю блока ввода и начинается сразу под перепиской.
+			VSplit([
+				Window(width=1),
+				HSplit([
+					ConditionalContainer(Window(FormattedTextControl(self.composer_title_fragments),
+						height=1, style="class:panel.title", wrap_lines=False), filter=Condition(self.composer_title_visible)),
+					ConditionalContainer(Window(FormattedTextControl(self.reply_banner_text), height=1, style="class:reply.banner"),
+						filter=Condition(lambda: self.replyTarget is not None)),
+					self.composer,
+					ConditionalContainer(self.emojiWindow, filter=Condition(self.emoji_visible)),
+				]),
+				Window(width=1),
+			]),
+			# Нижней рамки нет: панель ввода прилегает к строке состояния вровень
+			# с левой панелью.
+		], style="class:composer")
+		self.leftPane = HSplit([
+			Window(height=1),
+			VSplit([
+				Window(width=1),
+				HSplit([
+					ConditionalContainer(Window(FormattedTextControl(self.sidebar_title_fragments),
+						height=1, style="class:panel.title", wrap_lines=False), filter=Condition(lambda: self.nLayoutMode != 2)),
+					self.chatWindow,
+				]),
+				Window(width=1),
+			]),
+			Window(height=1),
+		], style="class:sidebar", width=lambda: max(8, self.app.output.get_size().columns // 5))
 		self.rightPane = HSplit([
-			Frame(self.history, title=self.chat_title_fragments),
-			ConditionalContainer(Window(FormattedTextControl(self.attachment_text), height=1),
-				filter=Condition(lambda: bool(self.attachmentDrafts.get(self.chatId)))),
-			DynamicContainer(lambda: composerBody if self.nLayoutMode == 2 else composerFrame),
-		], width=Dimension(weight=4))
+			Window(height=1),
+			VSplit([
+				Window(width=1),
+				HSplit([
+					Window(FormattedTextControl(self.chat_title_fragments), height=1, style="class:panel.title",
+						wrap_lines=False),
+					self.history,
+					ConditionalContainer(Window(FormattedTextControl(self.attachment_text), height=1),
+						filter=Condition(lambda: bool(self.attachmentDrafts.get(self.chatId)))),
+				]),
+				Window(width=1),
+			]),
+			Window(height=1),
+		], width=Dimension(weight=4), style="class:history")
 		self.scriptFloat = Float(left=2, top=6, height=lambda: self.script_picker_height(),
 			width=lambda: self.script_picker_width(),
+			z_index=2,
 			content=ConditionalContainer(scriptPicker, filter=Condition(lambda: self.bScriptPickerOpen)))
 		self.clearFloat = Float(left=0, top=0, height=1, width=lambda: self.clear_button_width(),
 			content=ConditionalContainer(
 				Window(FormattedTextControl(self.clear_button_fragments), height=1, style="class:clear.button"),
 				filter=Condition(lambda: bool(self.composer.text))))
 		layout = Layout(FloatContainer(content=HSplit([
-			ConditionalContainer(Window(FormattedTextControl(" MAX Term"), height=1, style="class:header"),
-				filter=Condition(lambda: self.bChromeVisible)),
-			VSplit([ConditionalContainer(self.leftPane, filter=Condition(lambda: self.bChatsVisible)), self.rightPane]),
+			VSplit([
+				ConditionalContainer(self.leftPane, filter=Condition(lambda: self.bChatsVisible)),
+				# Поле ввода лежит на переписке: по бокам панели ввода —
+				# «заливка» фоном истории, так что поле выглядит вложенным
+				# в окно сообщений. Снизу панель прилегает к статусу вровень
+				# с левой панелью.
+				HSplit([
+					self.rightPane,
+					VSplit([
+						Window(width=2, style="class:history"),
+						composerPanel,
+						Window(width=2, style="class:history"),
+					]),
+				]),
+			]),
 			ConditionalContainer(HSplit([
-				Window(FormattedTextControl(lambda: single_line(self.sStatus)), height=1, style="class:status"),
-				Window(FormattedTextControl(self.footer_fragments), height=1, style="class:footer"),
-			]), filter=Condition(lambda: self.bChromeVisible)),
-		]), floats=[Float(left=2, right=2, top=2, bottom=2,
+				ConditionalContainer(Window(FormattedTextControl(lambda: " " + single_line(self.sStatus)), height=1,
+					style="class:status"), filter=Condition(self.status_visible)),
+				Window(FormattedTextControl(self.visible_footer_fragments),
+					height=self.footer_height, wrap_lines=False),
+			], style="class:footer"), filter=Condition(lambda: self.bChromeVisible)),
+		]), floats=[Float(left=2, right=2, top=2, bottom=2, z_index=2,
 			content=ConditionalContainer(imagePicker, filter=Condition(lambda: self.bImagePickerOpen))),
 			self.scriptFloat,
 			self.clearFloat,
-			Float(left=2, right=2, top=2, height=5,
+			Float(left=2, right=2, top=2, height=6, z_index=2,
 				content=ConditionalContainer(filePicker, filter=Condition(lambda: self.bFilePickerOpen))),
+			Float(width=lambda: min(52, self.app.output.get_size().columns),
+				height=lambda: min(len(self.themeNames) + 5, self.app.output.get_size().rows),
+				z_index=3, content=ConditionalContainer(themePicker, filter=Condition(lambda: self.bThemePickerOpen))),
 			Float(left=0, top=0, width=1, height=1, z_index=100,
 				content=ConditionalContainer(Window(FormattedTextControl("●"), style="class:error.indicator"),
 					filter=Condition(lambda: self.bErrorVisible)))]), focused_element=self.composer)
-		self.app = Application(layout=layout, key_bindings=self.key_bindings(), full_screen=True, mouse_support=True, input=input, output=output, before_render=self.prepare_render, after_render=self.render_thumbnails, style=Style.from_dict({
-			"header": "bg:#30465f #ffffff bold",
-			"status": "",
-			"footer": "",
-			"footer.key": "bg:#30465f #ffffff",
-			"clear.button": "bg:#3b4d63 #ffffff bold",
-			"footer.online": "bg:#30465f fg:#7bc96f bold",
-			"chat.current": "#5fd7ff bold",
-			"chat.highlight": "bg:#40576f #ffffff bold",
-			"chat.online": "fg:#7bc96f",
-			"chat.offline": "fg:#5a6472",
-			"frame.label": "#5fd7ff bold",
-			"image-picker": "bg:#263544 #ffffff",
-			"reaction.own": "bg:#666666 #ffffff",
-			"reply": "fg:#8fb3d9",
-			"pin": "fg:#d7af5f",
-			"reply.banner": "bg:#263544 fg:#8fb3d9",
-			"link": "underline",
-			"error.indicator": "fg:#ff0000 bg:default bold",
-			"scrollbar.track": "bg:default #888888",
-			"scrollbar.thumb": "bg:default #888888 bold",
-		}))
+		baseStyle = Style.from_dict({})
+		self.app = Application(layout=layout, key_bindings=self.key_bindings(), full_screen=True, mouse_support=True,
+			input=input, output=output, before_render=self.prepare_render, after_render=self.render_thumbnails,
+			style=merge_styles([baseStyle, DynamicStyle(lambda: self.themeStyle)]))
 
 		self.app.after_render += self.emoji_mouse_handlers
 
@@ -393,7 +483,7 @@ class CTerminal:
 	def set_reply_target(self, message):
 		self.replyTarget = message
 		self.reactionSelector = None
-		self.app.layout.focus(self.composer)
+		self.focus_composer()
 		self.render_history()
 		self.app.invalidate()
 		self.set_status(f"Ответ на сообщение от {single_line(message.sender)} · Enter: отправить · Esc: отменить")
@@ -435,7 +525,8 @@ class CTerminal:
 			self.render_history()
 			return
 		if self.thumbnails:
-			self.thumbnails.render(self.history.window, self.history.document, self.thumbnailRows, self.bImagePickerOpen or self.bFilePickerOpen)
+			self.thumbnails.render(self.history.window, self.history.document, self.thumbnailRows,
+				self.bImagePickerOpen or self.bFilePickerOpen or self.bScriptPickerOpen or self.bThemePickerOpen)
 
 	def prepare_render(self, app):
 		if self.thumbnails:
@@ -452,8 +543,7 @@ class CTerminal:
 		self.screenSize = size
 
 	def visible_chats(self):
-		sSearch = self.search.text.casefold()
-		return [chat for chat in self.chats.values() if sSearch in chat.title.casefold()]
+		return list(self.chats.values())
 
 	def composer_text_changed(self, buffer):
 		"""Текст поля ввода изменился: кнопка [X] видна только при непустом тексте."""
@@ -483,21 +573,86 @@ class CTerminal:
 				self.clearFloat.top = max(1, nTop)
 		return 3
 
-	def footer_fragments(self):
-		"""Нижнее меню: отдельные кнопки на прозрачном фоне, между ними прозрачные отступы.
+	def footer_fragments(self, nWidth=None):
+		"""Кнопки на общей подложке; отступы между кнопками наследуют фон панели.
 
-		Каждая кнопка несёт свою заливку (class:footer.key / footer.online);
-		зазоры между ними — пустые фрагменты без стиля, заливки всей панели нет.
+		С известной шириной окна каждый ряд растягивается на всю ширину:
+		первая кнопка у левого края, последняя у правого, промежутки между
+		кнопками распределяются поровну. Без ширины — компактная раскладка
+		с фиксированными парами пробелов (используют юнит-тесты).
 		"""
-		fragments = [("", " ")]
+		buttons = []
 		if self.bOnlineStatus:
-			fragments.append(("class:footer.online", " ● Онлайн ", self.footer_click("online")))
-			fragments.append(("", "  "))
-		for nIndex, (sLabel, sAction) in enumerate(FOOTER_ITEMS):
-			if nIndex > 0:
-				fragments.append(("", "  "))
-			fragments.append(("class:footer.key", " " + sLabel + " ", self.footer_click(sAction)))
+			buttons.append(("class:footer.online", " ● Онлайн ", self.footer_click("online")))
+		buttons.extend(("class:footer.key", " " + sLabel + " ", self.footer_click(sAction))
+			for sLabel, sAction in FOOTER_ITEMS)
+		if nWidth is None:
+			fragments = []
+			nColumn = 0
+			for nIndex, button in enumerate(buttons):
+				nButtonWidth = len(button[1])
+				if nIndex > 0:
+					fragments.append(("", "  "))
+					nColumn += 2
+				fragments.append(button)
+				nColumn += nButtonWidth
+			return fragments
+		# Разбиение на ряды: между кнопками резервируем минимум два пробела.
+		aRows = []
+		aRow = []
+		nColumn = 0
+		for button in buttons:
+			nButtonWidth = len(button[1])
+			if aRow and nColumn + 2 + nButtonWidth > nWidth:
+				aRows.append(aRow)
+				aRow = []
+				nColumn = 0
+			aRow.append(button)
+			nColumn += nButtonWidth
+		if aRow:
+			aRows.append(aRow)
+		# Растягивание рядов: свободная ширина распределяется между кнопками.
+		fragments = []
+		for nRowIndex, aRow in enumerate(aRows):
+			if nRowIndex > 0:
+				fragments.append(("", "\n"))
+			nButtonsWidth = sum(len(button[1]) for button in aRow)
+			nGaps = len(aRow) - 1
+			if nGaps:
+				nFree = max(0, nWidth - nButtonsWidth)
+				aGaps = [nFree // nGaps] * nGaps
+				for nIndex in range(nFree % nGaps):
+					aGaps[nIndex] += 1
+			for nIndex, button in enumerate(aRow):
+				fragments.append(button)
+				if nIndex < nGaps:
+					fragments.append(("", " " * aGaps[nIndex]))
 		return fragments
+
+	def visible_footer_fragments(self):
+		return self.footer_fragments(self.app.output.get_size().columns)
+
+	def footer_height(self):
+		return 1 + sum(fragment[1] == "\n" for fragment in self.visible_footer_fragments())
+
+	def spare_rows(self):
+		# Под историей пять фиксированных строк (статус, эмодзи, заголовок,
+		# две строки поля ввода); две сверх того — запас, чтобы история
+		# оставалась видимой с отступами.
+		nDraftRows = bool(self.replyTarget) + bool(self.attachmentDrafts.get(self.chatId))
+		nFooterRows = self.footer_height() if self.bChromeVisible else 0
+		return self.app.output.get_size().rows - nFooterRows - 7 - nDraftRows
+
+	def status_visible(self):
+		return self.spare_rows() >= 2
+
+	def emoji_visible(self):
+		# На низких окнах строка эмодзи уступает место верхней строке панелей,
+		# иначе раскладка уходит за верхний край терминала.
+		return self.spare_rows() >= 5
+
+	def composer_title_visible(self):
+		return self.nLayoutMode != 2 and self.spare_rows() >= 1
 
 	def footer_click(self, sAction):
 		"""Обработчик клика по элементу нижнего меню — то же, что одноимённая F-клавиша."""
@@ -519,6 +674,10 @@ class CTerminal:
 				self.spawn(self.toggle_online())
 			elif sAction == "scripts":
 				self.show_script_picker()
+			elif sAction == "themes":
+				self.show_theme_picker()
+			elif sAction == "exit":
+				self.app.exit()
 		return on_mouse
 
 	def toggle_layout_mode(self):
@@ -527,16 +686,38 @@ class CTerminal:
 		self.bChromeVisible = self.nLayoutMode == 0
 		self.app.invalidate()
 
-	def filter_changed(self, buffer):
-		self.nHighlighted = 0
-		self.app.invalidate()
-
 	def chat_title(self):
 		chat = self.chats.get(self.chatId)
 		return single_line(chat.title) if chat else "Выберите чат слева"
 
 	def chat_title_fragments(self):
-		return [("", self.chat_title(), self.toggle_chats)]
+		"""Название чата с линией-разделителем до края панели."""
+		sTitle = " " + self.chat_title() + " "
+		nWidth = self.app.output.get_size().columns
+		nContent = nWidth - max(8, nWidth // 5) - 2
+		return [("", sTitle, self.toggle_chats), ("", "─" * max(0, nContent - len(sTitle)))]
+
+	def sidebar_title_fragments(self):
+		"""Заголовок списка чатов с линией-разделителем до края панели."""
+		sTitle = " Чаты "
+		nContent = max(8, self.app.output.get_size().columns // 5) - 2
+		return [("", sTitle, self.hide_chats), ("", "─" * max(0, nContent - len(sTitle)))]
+
+	def composer_title_fragments(self):
+		"""Заголовок поля ввода: «Сообщение», линия и подсказки клавиш справа.
+
+		Поле ввода лежит на переписке с «заливкой» по бокам (2 колонки)
+		и снизу (1 строка), поэтому линия-заполнитель считается от ширины
+		правой колонки за вычетом подложки и рамок панели.
+		"""
+		nColumns = self.app.output.get_size().columns
+		nContent = max(1, nColumns - max(8, nColumns // 5) - 6)
+		sTitle = " Сообщение "
+		sHint = " Enter: отправить · Alt+Enter: новая строка"
+		nFill = nContent - len(sTitle) - len(sHint)
+		if nFill < 2:
+			return [("", sTitle), ("", "─" * max(0, nContent - len(sTitle)))]
+		return [("", sTitle), ("", "─" * nFill), ("", sHint)]
 
 	def toggle_chats(self, event):
 		if event.button == MouseButton.LEFT and event.event_type == MouseEventType.MOUSE_UP:
@@ -548,7 +729,7 @@ class CTerminal:
 	def hide_chats(self, event):
 		if event.button == MouseButton.LEFT and event.event_type == MouseEventType.MOUSE_UP:
 			self.bChatsVisible = False
-			if self.app.layout.has_focus(self.chatWindow) or self.app.layout.has_focus(self.search):
+			if self.app.layout.has_focus(self.chatWindow):
 				self.app.layout.focus(self.composer)
 			self.app.invalidate()
 
@@ -596,6 +777,11 @@ class CTerminal:
 		def window_unfocused(event):
 			self.bWindowFocused = False
 
+		@bindings.add("f7")
+		def show_themes(event):
+			self.show_theme_picker()
+
+		@bindings.add("f10")
 		@bindings.add("c-q")
 		def exit_app(event):
 			event.app.exit()
@@ -612,7 +798,7 @@ class CTerminal:
 				else:
 					self.filePath.buffer.start_completion(select_first=True)
 				return
-			if self.bImagePickerOpen or self.bFilePickerOpen or self.bScriptPickerOpen:
+			if self.bImagePickerOpen or self.bFilePickerOpen or self.bScriptPickerOpen or self.bThemePickerOpen:
 				return
 			if event.app.layout.has_focus(self.composer):
 				self.show_chats()
@@ -622,15 +808,11 @@ class CTerminal:
 		def previous_panel(event):
 			next_panel(event)
 
-		@bindings.add("c-f")
-		def search(event):
-			if self.bImagePickerOpen or self.bFilePickerOpen or self.bScriptPickerOpen:
-				return
-			self.show_chats()
-			event.app.layout.focus(self.search)
-
 		@bindings.add("escape")
 		def focus_chats(event):
+			if self.bThemePickerOpen:
+				self.close_theme_picker()
+				return
 			if self.cancel_reply():
 				return
 			if self.bFilePickerOpen:
@@ -645,13 +827,9 @@ class CTerminal:
 			self.show_chats()
 			event.app.layout.focus(self.chatWindow)
 
-		@bindings.add("escape", "r")
+		@bindings.add("escape", "r", filter=Condition(lambda: not self.bThemePickerOpen))
 		def reply_to_last_message(event):
 			self.reply_to_last()
-
-		@bindings.add("enter", filter=has_focus(self.search))
-		def search_done(event):
-			event.app.layout.focus(self.chatWindow)
 
 		@bindings.add("up", filter=has_focus(self.chatControl))
 		def previous_chat(event):
@@ -687,7 +865,7 @@ class CTerminal:
 			if event.app.current_buffer.selection_state is not None:
 				self.copy_selection()
 				return
-			if self.bImagePickerOpen or self.bFilePickerOpen or self.bScriptPickerOpen:
+			if self.bImagePickerOpen or self.bFilePickerOpen or self.bScriptPickerOpen or self.bThemePickerOpen:
 				return
 			self.composer.buffer.reset()
 
@@ -703,7 +881,7 @@ class CTerminal:
 		def paste_clipboard(event):
 			self.spawn(self.paste_clipboard())
 
-		@bindings.add("f7", filter=has_focus(self.composer))
+		@bindings.add("f1", filter=has_focus(self.composer))
 		def remove_attachment(event):
 			if not self.bSending and self.attachmentDrafts.get(self.chatId):
 				self.attachmentDrafts[self.chatId].pop()
@@ -741,6 +919,26 @@ class CTerminal:
 		def run_selected_script(event):
 			self.spawn(self.run_script(self.scriptNames[self.nScriptIndex]))
 
+		@bindings.add("up", filter=has_focus(self.themeControl))
+		def previous_theme(event):
+			self.move_theme_selection(-1)
+
+		@bindings.add("down", filter=has_focus(self.themeControl))
+		def next_theme(event):
+			self.move_theme_selection(1)
+
+		@bindings.add("left", filter=has_focus(self.themeControl))
+		def dark_theme(event):
+			self.select_theme_mode("dark")
+
+		@bindings.add("right", filter=has_focus(self.themeControl))
+		def light_theme(event):
+			self.select_theme_mode("light")
+
+		@bindings.add("enter", filter=has_focus(self.themeControl))
+		def select_theme(event):
+			self.apply_theme()
+
 		@bindings.add("f2")
 		def show_images(event):
 			self.show_image_picker()
@@ -761,13 +959,16 @@ class CTerminal:
 		def refresh(event):
 			self.spawn(self.refresh_chats())
 
-		@bindings.add("f4")
+		@bindings.add("f4", filter=Condition(lambda: not self.bThemePickerOpen))
 		def load_history(event):
 			if self.chatId is not None:
 				self.spawn(self.open_chat(self.chatId, 100))
 
 		@bindings.add("pageup")
 		def page_up(event):
+			if self.bThemePickerOpen:
+				self.move_theme_selection(-10)
+				return
 			if self.bImagePickerOpen:
 				self.nImageIndex = max(0, self.nImageIndex - 10)
 				return
@@ -776,6 +977,9 @@ class CTerminal:
 
 		@bindings.add("pagedown")
 		def page_down(event):
+			if self.bThemePickerOpen:
+				self.move_theme_selection(10)
+				return
 			if self.bImagePickerOpen:
 				self.nImageIndex = min(len(self.imageChoices) - 1, self.nImageIndex + 10)
 				return
@@ -786,10 +990,10 @@ class CTerminal:
 
 	def attachment_text(self):
 		items = self.attachmentDrafts.get(self.chatId, [])
-		return " Вложения: " + ", ".join(single_line(item.name) for item in items) + " · F7: убрать последнее"
+		return "Вложения: " + ", ".join(single_line(item.name) for item in items) + " · F1: убрать последнее"
 
 	def show_file_picker(self):
-		if self.bImagePickerOpen or self.bAttaching:
+		if self.bImagePickerOpen or self.bThemePickerOpen or self.bAttaching:
 			return
 		if self.chatId is None:
 			self.set_status("Сначала выберите чат")
@@ -800,7 +1004,7 @@ class CTerminal:
 
 	def close_file_picker(self):
 		self.bFilePickerOpen = False
-		self.app.layout.focus(self.composer)
+		self.focus_composer()
 		self.app.invalidate()
 
 	def stage_image(self, chatId, data=None, sPath=None):
@@ -812,7 +1016,7 @@ class CTerminal:
 			self.outgoing = COutgoingImages()
 		image = self.outgoing.add_path(sPath) if sPath is not None else self.outgoing.add_bytes(data)
 		self.attachmentDrafts[chatId].append(image)
-		self.set_status("Изображение прикреплено. Enter: отправить · F6: ещё файл · F7: убрать")
+		self.set_status("Изображение прикреплено. Enter: отправить · F6: ещё файл · F1: убрать")
 
 	async def attach_file(self):
 		if self.bAttaching:
@@ -891,15 +1095,14 @@ class CTerminal:
 		except Exception:
 			pass
 		# Зажим у краёв экрана: не уезжать за левую границу и не обрезаться справа.
-		self.scriptFloat.left = max(1, min(nLeft, max(1, nColumns - SCRIPT_PICKER_MAX_WIDTH - 1)))
+		nWidthLimit = min(SCRIPT_PICKER_MAX_WIDTH, max(1, nColumns - 2))
+		self.scriptFloat.left = max(1, min(nLeft, nColumns - nWidthLimit - 1))
 		self.scriptFloat.top = max(1, nTop - self.script_picker_height() - 1)
 
 	def script_picker_width(self):
 		"""Ширина меню скриптов: две колонки по самой длинной строке + запас.
 
-		Раньше меню растягивалось на весь терминал (Float left=2, right=2);
-		широкие рамки вокруг коротких имён выглядят неопрятно. Заодно —
-		хук выравнивания меню над полем ввода (вызывается на каждом рендере).
+		Позиция меню над полем ввода пересчитывается при каждой отрисовке.
 		Имена раскладываются по рядам (a b / c d / …), колонки выравниваются
 		по своей самой длинной строке, между ними — SCRIPT_PICKER_COLUMN_GAP.
 		"""
@@ -912,17 +1115,13 @@ class CTerminal:
 		if nRows and nColWidths[1]:
 			nContentWidth += SCRIPT_PICKER_COLUMN_GAP
 		nLongest = max(nContentWidth, len(SCRIPT_PICKER_HINT))
-		return max(SCRIPT_PICKER_MIN_WIDTH,
-			min(nLongest + SCRIPT_PICKER_PADDING, SCRIPT_PICKER_MAX_WIDTH))
+		return min(max(1, self.app.output.get_size().columns - 2), max(SCRIPT_PICKER_MIN_WIDTH,
+			min(nLongest + SCRIPT_PICKER_PADDING, SCRIPT_PICKER_MAX_WIDTH)))
 
 	def script_picker_height(self):
-		"""Высота меню скриптов: ряды списка в две колонки + подсказка и рамки.
-
-		Растёт под содержимое (скрипты в две колонки), но не выше прежнего
-		лимита SCRIPT_PICKER_HEIGHT, чтобы меню не заняло весь терминал.
-		"""
+		"""Высота меню скриптов: рамка + заголовок + подсказка + ряды списка."""
 		nRows = (len(self.scriptNames) + 1) // 2
-		return min(SCRIPT_PICKER_HEIGHT, nRows + 3)
+		return min(SCRIPT_PICKER_HEIGHT, nRows + 4, max(1, self.app.output.get_size().rows - 2))
 
 	def script_fragments(self):
 		fragments = []
@@ -950,7 +1149,7 @@ class CTerminal:
 
 	def show_script_picker(self):
 		"""F9: меню скриптов из scripts/ рядом с приложением (имена без пути и .sh)."""
-		if self.bImagePickerOpen or self.bFilePickerOpen:
+		if self.bImagePickerOpen or self.bFilePickerOpen or self.bThemePickerOpen:
 			return
 		if self.bScriptPickerOpen:
 			self.close_script_picker()
@@ -972,8 +1171,124 @@ class CTerminal:
 
 	def close_script_picker(self):
 		self.bScriptPickerOpen = False
-		self.app.layout.focus(self.composer)
+		self.focus_composer()
 		self.app.invalidate()
+
+	def show_theme_picker(self):
+		if self.bThemePickerOpen:
+			self.close_theme_picker()
+			return
+		if not self.themeNames:
+			self.set_status("Встроенные темы OpenCode не найдены")
+			return
+		self.nThemeIndex = self.themeNames.index(self.sTheme) if self.sTheme in self.themeNames else 0
+		self.sThemeModeDraft = self.sThemeMode
+		self.themePreviousWindow = self.app.layout.current_window
+		self.bThemePickerOpen = True
+		self.app.layout.focus(self.themeControl)
+		self.app.invalidate()
+
+	def close_theme_picker(self):
+		self.bThemePickerOpen = False
+		self.sThemeModeDraft = self.sThemeMode
+		if self.themePreviousWindow in walk(self.app.layout.container, skip_hidden=True):
+			self.app.layout.focus(self.themePreviousWindow)
+		else:
+			self.focus_composer()
+		self.themePreviousWindow = None
+		self.app.invalidate()
+
+	def focus_composer(self):
+		if not self.bThemePickerOpen:
+			self.app.layout.focus(self.composer)
+
+	def move_theme_selection(self, nDelta):
+		self.nThemeIndex = max(0, min(len(self.themeNames) - 1, self.nThemeIndex + nDelta))
+		self.app.invalidate()
+
+	def select_theme_mode(self, sMode):
+		self.sThemeModeDraft = sMode
+		self.app.invalidate()
+
+	def theme_mode_fragments(self):
+		fragments = []
+		for sMode, sLabel in THEME_MODES.items():
+			def on_mouse(event, sChoice=sMode):
+				if event.event_type == MouseEventType.MOUSE_UP and event.button == MouseButton.LEFT:
+					self.select_theme_mode(sChoice)
+			sStyle = "class:chat.highlight" if sMode == self.sThemeModeDraft else "class:footer.key"
+			fragments.append((sStyle, f" {sLabel} ", on_mouse))
+			fragments.append(("", " "))
+		return fragments
+
+	def theme_fragments(self):
+		fragments = []
+		for nIndex, sName in enumerate(self.themeNames):
+			def on_mouse(event, nRow=nIndex):
+				if event.event_type == MouseEventType.SCROLL_UP:
+					self.move_theme_selection(-1)
+				elif event.event_type == MouseEventType.SCROLL_DOWN:
+					self.move_theme_selection(1)
+				elif event.event_type == MouseEventType.MOUSE_UP and event.button == MouseButton.LEFT:
+					self.nThemeIndex = nRow
+					self.apply_theme()
+			sStyle = "class:chat.highlight" if nIndex == self.nThemeIndex else ""
+			sMarker = "● " if sName == self.sTheme else "  "
+			if nIndex > 0:
+				fragments.append(("", "\n"))
+			fragments.append((sStyle, sMarker + sName, on_mouse))
+		return fragments
+
+	def load_theme_config(self):
+		"""Тема и режим из theme.conf каталога состояний; по умолчанию — opencode dark.
+
+		Несуществующий или повреждённый файл, неизвестная тема или режим
+		не считаются ошибкой: используется значение по умолчанию.
+		"""
+		sName, sMode = DEFAULT_THEME, "dark"
+		if not self.sStateDir:
+			return sName, sMode
+		try:
+			aValues = {}
+			for sLine in (Path(self.sStateDir) / THEME_CONFIG_NAME).read_text(encoding="utf-8").splitlines():
+				if "=" in sLine:
+					sKey, sValue = sLine.split("=", 1)
+					aValues[sKey.strip()] = sValue.strip()
+		except OSError:
+			return sName, sMode
+		if aValues.get("theme") in self.themeNames:
+			sName = aValues["theme"]
+		if aValues.get("mode") in THEME_MODES:
+			sMode = aValues["mode"]
+		return sName, sMode
+
+	def save_theme_config(self):
+		"""Записать текущую тему и режим в theme.conf каталога состояний."""
+		if not self.sStateDir:
+			return
+		oPath = Path(self.sStateDir) / THEME_CONFIG_NAME
+		oTemp = oPath.with_name(oPath.name + ".tmp")
+		try:
+			oPath.parent.mkdir(parents=True, exist_ok=True)
+			oTemp.write_text(f"theme={self.sTheme}\nmode={self.sThemeMode}\n", encoding="utf-8")
+			os.chmod(oTemp, 0o600)
+			os.replace(oTemp, oPath)
+		except OSError:
+			logging.getLogger(__name__).warning("Не удалось сохранить тему в %s", oPath)
+
+	def apply_theme(self):
+		sName = self.themeNames[self.nThemeIndex]
+		try:
+			self.themeStyle = theme_style(sName, self.sThemeModeDraft)
+		except (OSError, ValueError) as error:
+			self.close_theme_picker()
+			self.set_status(f"Не удалось применить тему: {single_line(str(error))}")
+			return
+		self.sTheme = sName
+		self.sThemeMode = self.sThemeModeDraft
+		self.save_theme_config()
+		self.close_theme_picker()
+		self.set_status(f"Тема: {sName} · {THEME_MODES[self.sThemeMode]}")
 
 	async def run_script(self, sName):
 		"""Выполнить выбранный скрипт и вставить его вывод в поле ввода чата."""
@@ -1027,10 +1342,9 @@ class CTerminal:
 			for nIndex, file in enumerate(message.files):
 				sLabel = f"{len(self.imageChoices) + 1}. {format_message(message)[:5]} {single_line(message.sender)}: {single_line(message.text)[:70]} · файл {nIndex + 1}"
 				self.imageChoices.append(CAttachmentChoice(file, sLabel))
-		self.imageChoicesChatId = self.chatId
 
 	def show_image_picker(self):
-		if self.bFilePickerOpen:
+		if self.bFilePickerOpen or self.bThemePickerOpen:
 			return
 		if self.bImagePickerOpen:
 			self.close_image_picker()
@@ -1048,7 +1362,7 @@ class CTerminal:
 
 	def close_image_picker(self):
 		self.bImagePickerOpen = False
-		self.app.layout.focus(self.composer)
+		self.focus_composer()
 		self.app.invalidate()
 
 	def scroll_history(self, event):
@@ -1173,26 +1487,30 @@ class CTerminal:
 	async def open_image(self, image=None):
 		if self.bOpeningImage:
 			return
-		if image is None:
+		bEnlarged = image is not None
+		choices = self.imageChoices
+		if not bEnlarged:
 			if not self.bImagePickerOpen or not self.imageChoices:
 				return
 		else:
-			# Клик по маркеру/превью: листание ←/→ идёт по всем медиа
-			# открытого чата, поэтому список пересобираем под текущий чат.
-			if self.imageChoicesChatId != self.chatId:
-				self._collect_image_choices()
-			for nIndex, choice in enumerate(self.imageChoices):
-				if getattr(choice.attachment, "url", None) == getattr(image, "url", None):
+			# История могла обновиться после открытия прошлого вложения.
+			self._collect_image_choices()
+			choices = self.imageChoices
+			for nIndex, choice in enumerate(choices):
+				if choice.attachment is image:
 					self.nImageIndex = nIndex
 					break
 			else:
+				# Вложение могло исчезнуть из истории между кликом и запуском задачи.
+				choices = [CAttachmentChoice(image, "")]
 				self.nImageIndex = 0
 		self.close_image_picker()
 		self.bOpeningImage = True
+		viewOptions = {"bEnlarged": True} if bEnlarged else {}
 		try:
 			viewer = self._image_viewer()
 			while True:
-				image = self.imageChoices[self.nImageIndex].attachment
+				image = choices[self.nImageIndex].attachment
 				if image.kind == "file":
 					await self.open_attachment(image)
 					return
@@ -1200,15 +1518,15 @@ class CTerminal:
 					self.set_status("Получаю ссылку на видео…")
 					sUrl = await self.backend.video_url(image)
 					self.set_status("Загружаю видео для просмотра…")
-					sWhere = await viewer.open_video(sUrl, image)
+					sWhere = await viewer.open_video(sUrl, image, **viewOptions)
 					self.set_status(f"Видео открыто {sWhere}. Закройте плеер, чтобы продолжить.")
 					return
 				self.set_status("Картинка открыта поверх чата: ←/→ листать, щёлкните по ней или нажмите любую клавишу для закрытия.")
-				nNav = await viewer.open(image)
+				nNav = await viewer.open(image, **viewOptions)
 				# Коды выхода оверлея: 0 — закрыто, 1 — листать влево, 2 — вправо.
 				if nNav == 1 and self.nImageIndex > 0:
 					self.nImageIndex -= 1
-				elif nNav == 2 and self.nImageIndex < len(self.imageChoices) - 1:
+				elif nNav == 2 and self.nImageIndex < len(choices) - 1:
 					self.nImageIndex += 1
 				else:
 					return
@@ -1404,11 +1722,11 @@ class CTerminal:
 			self.composer.buffer.cursor_position = len(self.composer.text)
 		if chatId in self.loading:
 			self.render_history(True)
-			self.app.layout.focus(self.composer)
+			self.focus_composer()
 			return
 		self.loading.add(chatId)
 		self.render_history(True)
-		self.app.layout.focus(self.composer)
+		self.focus_composer()
 		self.set_status("Загрузка истории…")
 		try:
 			messages = await self.backend.history(chatId, nCount)

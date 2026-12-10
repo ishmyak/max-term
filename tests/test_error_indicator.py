@@ -43,7 +43,7 @@ class CErrorIndicatorTests(unittest.IsolatedAsyncioTestCase):
 				await asyncio.to_thread(logging.getLogger("pymax.app").error, "api error opcode=178 seq=16")
 				await self.wait_until(lambda: terminal.bErrorVisible and red_circle())
 				style = terminal.app.renderer._last_screen.data_buffer[0][0].style
-				self.assertEqual(terminal.app._merged_style.get_attrs_for_style_str(style).color, "ff0000")
+				self.assertEqual(terminal.app._merged_style.get_attrs_for_style_str(style).color, "e06c75")
 				firstTimer = terminal.errorTimer
 				self.assertEqual((Path(directory) / "max-term.error").stat().st_mode & 0o777, 0o600)
 				# A different process, like the image preview, also signals errors.

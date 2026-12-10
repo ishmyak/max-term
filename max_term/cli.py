@@ -54,7 +54,7 @@ def main():
 		else:
 			from .account import CAccountBackend
 			backend, sMode = CAccountBackend(args.state_dir, args.phone, args.proxy), "личный аккаунт · PyMax (неофициальный протокол)"
-		asyncio.run(run_terminal(CTerminal(backend, sMode, sImageProxy=args.proxy, sImageCaFile=args.ca_file)))
+		asyncio.run(run_terminal(CTerminal(backend, sMode, sImageProxy=args.proxy, sImageCaFile=args.ca_file, sStateDir=args.state_dir)))
 	except KeyboardInterrupt:
 		pass
 	except ImportError:
