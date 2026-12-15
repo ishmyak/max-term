@@ -781,6 +781,44 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 			pass
 		self.backend.refresh_presence.assert_not_awaited()
 
+	async def test_watch_presence_survives_presence_poll_failure(self):
+		# Разовый сбой опроса (обрыв/глюк сети) не должен глушить фоновую
+		# задачу навсегда: исключение логируется, а цикл продолжает опрос.
+		self.backend.chats[0].nContactId = 5
+		self.terminal.app.invalidate = MagicMock()
+		# Константа интервала в модуле tui: сокращаем до 0.05, чтобы пройти
+		# несколько проходов цикла за короткое время.
+		with patch("max_term.tui.PRESENCE_POLL_SECONDS", 0.05), \
+				patch.object(self.terminal.backend, "refresh_presence",
+					new=AsyncMock(side_effect=RuntimeError("сбой сети"))) as refresh:
+			task = asyncio.create_task(self.terminal.watch_presence())
+			await asyncio.sleep(0.15)
+			# Задача жива после сбоя и продолжает опрос (не упала навсегда).
+			self.assertFalse(task.done(), "watch_presence умерла из-за разового сбоя опроса")
+			task.cancel()
+			try:
+				await task
+			except asyncio.CancelledError:
+				pass
+		# Цикл пережил сбой и выполнил последующие итерации опроса.
+		self.assertGreaterEqual(len(refresh.await_args_list), 2)
+
+	async def test_refresh_chats_drops_chats_removed_on_server(self):
+		# Чат, которого больше нет в ответе сервера (удалён/потерян доступ),
+		# должен исчезнуть из сайдбара, а не оставаться через .update().
+		from max_term.model import CChat
+		self.terminal.chats = {
+			1: CChat(1, "Остаётся"),
+			2: CChat(2, "Демо"),
+			99: CChat(99, "Удалён на сервере"),
+		}
+		self.terminal.spawn = MagicMock(side_effect=lambda coroutine: coroutine.close())
+		self.backend.list_chats = AsyncMock(return_value=[CChat(1, "Остаётся")])
+		await self.terminal.refresh_chats()
+		self.assertEqual(list(self.terminal.chats), [1])
+		self.assertEqual(self.terminal.chats[1].title, "Остаётся")
+		self.backend.list_chats.assert_awaited_once()
+
 	def test_backend_contract_optional_features_raise_not_implemented(self):
 		demo = CDemoBackend()
 		self.assertIsInstance(demo, CBackendBase)
@@ -982,9 +1020,20 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.assertEqual(self.terminal.history.buffer.cursor_position, len(self.terminal.history.text))
 		self.assertTrue(self.terminal.history.text.endswith("Вы: Последнее сообщение"))
 
-	async def test_new_incoming_message_scrolls_open_chat_to_end(self):
+	async def test_new_incoming_message_preserves_reading_position_when_scrolled_up(self):
+		# Новое сообщение в открытом чате, прокрученном вверх, не должно вырывать
+		# строку из-под чтения (задача 12): позиция чтения сохраняется.
 		await self.terminal.open_chat(1)
 		self.terminal.history.buffer.cursor_position = 0
+		await self.terminal.receive(CMessage("new", 1, "Иван", "Новое сообщение", 2000))
+		self.assertEqual(self.terminal.history.buffer.cursor_position, 0)
+		self.assertTrue(self.terminal.history.text.endswith("Иван: Новое сообщение"))
+
+	async def test_new_incoming_message_scrolls_to_end_when_already_at_bottom(self):
+		# Если пользователь в самом низу истории, новое сообщение дорисовывается
+		# вниз (вью остаётся внизу).
+		await self.terminal.open_chat(1)
+		# Открытый чат уже внизу; новое входящее сообщение должно остаться внизу.
 		await self.terminal.receive(CMessage("new", 1, "Иван", "Новое сообщение", 2000))
 		self.assertEqual(self.terminal.history.buffer.cursor_position, len(self.terminal.history.text))
 		self.assertTrue(self.terminal.history.text.endswith("Иван: Новое сообщение"))
@@ -996,6 +1045,30 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.terminal.history.buffer.cursor_position = 0
 		await self.terminal.receive(message)
 		self.assertEqual(self.terminal.history.buffer.cursor_position, 0)
+
+	async def test_chat_reload_preserves_scroll_position_instead_of_jumping_to_end(self):
+		# Повторный вызов open_chat на уже открытый чат (F4 — догрузка истории)
+		# не должен сбрасывать позицию чтения: render_history вызывается без
+		# bScrollToEnd. При первом открытии чата прокрутка всё же уходит в конец,
+		# и после переподключения (restore_chat — полная перезагрузка) тоже.
+		calls = []
+		original = self.terminal.render_history
+		def capture(bScrollToEnd=False):
+			calls.append(bScrollToEnd)
+			original(bScrollToEnd)
+		self.terminal.render_history = capture
+		await self.terminal.open_chat(1)          # первое открытие — вниз
+		nFirstOpen = calls[-1]
+		calls.clear()
+		await self.terminal.open_chat(1)          # догрузка того же чата — сохранить позицию
+		nReload = calls[-1]
+		calls.clear()
+		self.terminal.connection_changed(False, "Нет связи")
+		await self.terminal.restore_chat()        # перезагрузка после обрыва — вниз
+		nRestore = calls[-1]
+		self.assertTrue(nFirstOpen)
+		self.assertFalse(nReload)
+		self.assertTrue(nRestore)
 
 	def test_message_format_contains_time_and_sender_without_chat_id(self):
 		sText = format_message(CMessage("1", -100, "Вы", "Привет"))
@@ -1089,6 +1162,35 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		for c in ("\x1b", "\x07", "\r", "\x9b", "\u202e"):
 			self.assertNotIn(c, sText)
 		self.assertIn("\nпривет", sText)
+
+	async def test_apply_theme_resets_thumbnail_color_cache_for_new_theme(self):
+		# После смены темы (F7) миниатюры, сгенерированные под старый фон,
+		# должны пересчитаться: сбрасываются thumbnailColors, кэш миниатюр и
+		# версия layout рендерера.
+		viewer = MagicMock()
+		viewer.thumbnailColors = ("#000000", "#ffffff")
+		viewer.thumbnails = MagicMock()
+		renderer = MagicMock()
+		renderer.images = MagicMock()
+		renderer.uploaded = MagicMock()
+		renderer.pending = MagicMock()
+		renderer.failed = MagicMock()
+		renderer.displayed = MagicMock()
+		renderer.nLayoutVersion = 5
+		self.terminal.imageViewer = viewer
+		self.terminal.thumbnails = renderer
+		with patch.object(self.terminal, "save_theme_config"), \
+				patch.object(self.terminal, "close_theme_picker"), \
+				patch.object(self.terminal, "set_status"):
+			self.terminal.apply_theme()
+		self.assertIsNone(viewer.thumbnailColors)
+		viewer.thumbnails.clear.assert_called_once()
+		renderer.clear.assert_called_once()
+		renderer.images.clear.assert_called_once()
+		renderer.uploaded.clear.assert_called_once()
+		renderer.pending.clear.assert_called_once()
+		renderer.failed.clear.assert_called_once()
+		self.assertEqual(renderer.nLayoutVersion, 6)
 
 
 class CScreenOutput(DummyOutput):

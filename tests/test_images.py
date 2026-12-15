@@ -144,13 +144,14 @@ class CImageTests(unittest.IsolatedAsyncioTestCase):
 		process = SimpleNamespace(returncode=0)
 		process.communicate = AsyncMock(return_value=(b"", b""))
 		with patch("max_term.images.shutil.which", return_value="/usr/bin/kitten"), \
-				patch("max_term.images.asyncio.create_subprocess_exec", new=AsyncMock(return_value=process)) as spawn:
+				patch("max_term.images.asyncio.create_subprocess_exec", new=AsyncMock(return_value=process)) as spawn, \
+				patch("max_term.images.get_log_path", return_value=Path("/tmp/max-term-state-test") / "max-term.log"):
 			self.assertEqual(await self.viewer.launch(pImage), 0)
 			self.assertEqual(await self.viewer.launch(pImage, bEnlarged=True), 0)
 		args = spawn.await_args_list[0].args
 		self.assertEqual(args[:7], ("kitten", "@", "launch", "--wait-for-child-to-exit", "--type=overlay", "--cwd=current", sys.executable))
 		self.assertNotIn("--keep-focus", args)
-		self.assertEqual(args[7:], ("-m", "max_term.image_preview", str(pImage.resolve())))
+		self.assertEqual(args[7:], ("-m", "max_term.image_preview", "--log-dir", "/tmp/max-term-state-test", str(pImage.resolve())))
 		self.assertEqual(spawn.await_args_list[1].args, args + ("--enlarged",))
 
 	@unittest.skipUnless(shutil.which("convert"), "ImageMagick not installed")
@@ -323,6 +324,36 @@ class CImageTests(unittest.IsolatedAsyncioTestCase):
 				await self.viewer.download_video("https://cdn.example/video.mp4", Path(self.viewer.directory.name) / "v.mp4")
 		self.assertEqual(list(Path(self.viewer.directory.name).glob("v.mp4")), [])
 
+	async def test_download_cancellation_cleans_partial_file(self):
+		# Отмена скачивания (закрытие приложения/тайм-аут извне) не должна
+		# оставлять частичный файл; _download чистит его и пробрасывает отмену.
+		pDest = Path(self.viewer.directory.name) / "video.mp4"
+		async def chunks(nSize):
+			yield b"partial"
+			raise asyncio.CancelledError()
+		response = SimpleNamespace(status=200, url=SimpleNamespace(scheme="https"), content_length=None, content=SimpleNamespace(iter_chunked=chunks))
+		request = MagicMock()
+		request.__aenter__ = AsyncMock(return_value=response)
+		session = MagicMock()
+		session.get.return_value = request
+		context = MagicMock()
+		context.__aenter__ = AsyncMock(return_value=session)
+		with patch("max_term.images.aiohttp.ClientSession", return_value=context):
+			with self.assertRaises(asyncio.CancelledError):
+				await self.viewer.download_video("https://cdn.example/video.mp4", pDest)
+		self.assertFalse(pDest.exists())
+
+	async def test_file_download_cancellation_cleans_reserved_file(self):
+		# Отмена в download_file не должна оставлять зарезервированный пустой
+		# файл в папке загрузок.
+		self.viewer.downloads = Path(self.viewer.directory.name)
+		async def cancelled(sUrl, pDestination, *args, **kwargs):
+			raise asyncio.CancelledError()
+		self.viewer._download = AsyncMock(side_effect=cancelled)
+		with self.assertRaises(asyncio.CancelledError):
+			await self.viewer.download_file("https://cdn.example/doc.txt", "doc.txt")
+		self.assertEqual(list(Path(self.viewer.directory.name).glob("doc.txt")), [])
+
 	async def test_video_player_missing_reports_actionable_error(self):
 		pVideo = Path(self.viewer.directory.name) / "video.mp4"
 		pVideo.write_bytes(b"data")
@@ -338,12 +369,13 @@ class CImageTests(unittest.IsolatedAsyncioTestCase):
 		process = SimpleNamespace(returncode=0)
 		process.communicate = AsyncMock(return_value=(b"", b""))
 		with patch("max_term.images.shutil.which", return_value="/usr/bin/kitten"), \
-				patch("max_term.images.asyncio.create_subprocess_exec", new=AsyncMock(return_value=process)) as spawn:
+				patch("max_term.images.asyncio.create_subprocess_exec", new=AsyncMock(return_value=process)) as spawn, \
+				patch("max_term.images.get_log_path", return_value=Path("/tmp/max-term-state-test") / "max-term.log"):
 			await self.viewer.launch(pImage)
 		args = spawn.await_args.args
 		self.assertEqual(args[:7], ("kitten", "@", "launch", "--wait-for-child-to-exit", "--type=overlay", "--cwd=current", sys.executable))
 		self.assertNotIn("--keep-focus", args)
-		self.assertEqual(args[7:], ("-m", "max_term.image_preview", str(pImage.resolve())))
+		self.assertEqual(args[7:], ("-m", "max_term.image_preview", "--log-dir", "/tmp/max-term-state-test", str(pImage.resolve())))
 
 	async def test_remote_control_failure_reports_settings_without_fallback(self):
 		pImage = Path(self.viewer.directory.name) / "image.png"
@@ -398,7 +430,11 @@ class CImageTests(unittest.IsolatedAsyncioTestCase):
 		async def download(sUrl, pFile):
 			pFile.write_bytes(PNG + b"\x00" * 100)
 		async def convert(*args):
-			Path(args[-1]).write_bytes(PNG)
+			# convert для миниатюры пишет в "PNG:/путь" — префикс формата не файл.
+			sOutput = args[-1]
+			if sOutput.startswith("PNG:"):
+				sOutput = sOutput[4:]
+			Path(sOutput).write_bytes(PNG)
 			return 0, b"", b""
 		self.viewer.download = download
 		self.viewer.run_process = AsyncMock(side_effect=convert)
@@ -406,3 +442,53 @@ class CImageTests(unittest.IsolatedAsyncioTestCase):
 			pPreview = await self.viewer.prepare(self.image)
 		self.assertEqual(pPreview.read_bytes(), PNG)
 		self.assertIn("-resize", self.viewer.run_process.await_args.args)
+
+	async def test_viewer_thumbnails_and_files_cache_are_bounded_lru(self):
+		# Кэши миниатюр и скачанных файлов не должны расти без границы:
+		# свыше лимита вытесняется давно не использованная запись.
+		with patch("max_term.images.MAX_CACHED_IMAGES", 2):
+			for n in range(3):
+				self.viewer.thumbnails[f"https://cdn.example/t{n}.png"] = b"data"
+				self.viewer._cache_touch(self.viewer.thumbnails, f"https://cdn.example/t{n}.png")
+				self.viewer._cache_prune(self.viewer.thumbnails)
+			self.assertEqual(list(self.viewer.thumbnails), ["https://cdn.example/t1.png", "https://cdn.example/t2.png"])
+			for n in range(3):
+				self.viewer.files[f"https://cdn.example/f{n}.png"] = f"/tmp/preview{n}.png"
+				self.viewer._cache_touch(self.viewer.files, f"https://cdn.example/f{n}.png")
+				self.viewer._cache_prune(self.viewer.files)
+			self.assertEqual(list(self.viewer.files), ["https://cdn.example/f1.png", "https://cdn.example/f2.png"])
+
+	async def test_convert_has_disk_limit_against_decompression_bombs(self):
+		# ImageMagick без -limit disk при переполнении памяти пишет дисковый кэш
+		# в /tmp и может заполнить диск гигабайтами (decompression bomb).
+		# Проверяем, что convert в prepare и thumbnail ограничивают и диск.
+		async def download(sUrl, pFile):
+			pFile.write_bytes(PNG + b"\x00" * 100)
+		async def convert(*args):
+			# convert для миниатюры пишет в "PNG:/путь" — префикс формата не файл.
+			sOutput = args[-1]
+			if sOutput.startswith("PNG:"):
+				sOutput = sOutput[4:]
+			Path(sOutput).write_bytes(PNG)
+			return 0, b"", b""
+		self.viewer.download = download
+		self.viewer.run_process = AsyncMock(side_effect=convert)
+		# prepare: крупный PNG уходит в конвертацию (MAX_PREVIEW мал) — видим -limit disk.
+		with patch("max_term.images.MAX_PREVIEW", len(PNG) + 1), patch("max_term.images.shutil.which", return_value="/usr/bin/convert"):
+			await self.viewer.prepare(self.image)
+		argsPrepare = self.viewer.run_process.await_args.args
+		self.assertIn("-limit", argsPrepare)
+		self.assertIn("disk", argsPrepare)
+		self.assertIn("128MiB", argsPrepare)
+		# thumbnail: независимо от формата всегда конвертит превью.
+		self.viewer.thumbnails.clear()
+		self.viewer.files.clear()
+		async def thumb_colors():
+			return ("#000000", "#ffffff")
+		self.viewer.thumbnail_colors = AsyncMock(side_effect=thumb_colors)
+		self.viewer.run_process = AsyncMock(side_effect=convert)
+		with patch("max_term.images.shutil.which", return_value="/usr/bin/convert"):
+			await self.viewer.thumbnail(self.image)
+		argsThumb = self.viewer.run_process.await_args.args
+		self.assertIn("-limit", argsThumb)
+		self.assertIn("disk", argsThumb)

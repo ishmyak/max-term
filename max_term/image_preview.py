@@ -5,6 +5,7 @@ import select
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 from prompt_toolkit.input import create_input
 from prompt_toolkit.input.vt100_parser import Vt100Parser
@@ -66,6 +67,14 @@ def navigation_code(sNav):
 	return 0
 
 
+def sImageLabel(sPath):
+	"""Короткая метка файла для диагностических логов: имя без каталога."""
+	try:
+		return Path(sPath).name
+	except Exception:
+		return str(sPath)
+
+
 def wait_for_close(input, output, onScroll=None):
 	# An overlay can inherit focus reports from the parent terminal window.
 	input.vt100_parser = CPreviewInputParser(input.vt100_parser.feed_key_callback)
@@ -103,12 +112,33 @@ def wait_for_close(input, output, onScroll=None):
 
 
 def show_image():
+	# Диагностика выводится в stderr оверлея: его перехватывает и логирует
+	# родитель (launch в images.py), поэтому она видна даже без настроенного
+	# логирования внутри оверлея. Логгер берём с явным именем max_term.*:
+	# при запуске `python -m` __name__ == "__main__", а для root-категории
+	# configure_logging ставит WARNING, и INFO-строки терялись бы.
+	sLog = logging.getLogger("max_term.image_preview")
 	sPlace = image_place(*terminal_size(), bEnlarged="--enlarged" in sys.argv[2:])
+	try:
+		pImage = Path(sys.argv[1])
+		nSize = pImage.stat().st_size if pImage.is_file() else -1
+		with open(pImage, "rb") as stream:
+			sHead = stream.read(16).hex()
+	except Exception:
+		nSize, sHead = -1, "?"
+	def diag(sMsg):
+		sLog.info(sMsg)
+		print(sMsg, file=sys.stderr, flush=True)
+	diag(f"Открываю изображение файл={sImageLabel(sys.argv[1])} байт={nSize} header={sHead} place={sPlace} "
+		f"TERM={os.environ.get('TERM')} KITTY_WINDOW_ID={os.environ.get('KITTY_WINDOW_ID','')} "
+		f"KITTY_LISTEN_ON={'да' if os.environ.get('KITTY_LISTEN_ON') else 'нет'}")
 	result = subprocess.run(
 		["kitten", "icat", "--stdin=no", "--place", sPlace, sys.argv[1]],
-		stderr=subprocess.PIPE)
+		stderr=subprocess.PIPE, timeout=60)
+	sErr = result.stderr.decode("utf-8", errors="replace") if result.stderr else ""
+	diag(f"kitten icat возврат: код={result.returncode} stderr={'{' + sErr[:200] + '}' if sErr else ''}")
 	if result.returncode:
-		logging.getLogger(__name__).error("kitten icat: код=%s stderr=%s", result.returncode, result.stderr.decode("utf-8", errors="replace"))
+		sLog.error("kitten icat: код=%s stderr=%s", result.returncode, sErr)
 		return result.returncode
 	scroll_image("start")
 	input = create_input()
@@ -122,12 +152,29 @@ def show_image():
 def main():
 	bLogging = False
 	try:
-		if os.environ.get("MAX_TERM_LOG_DIR"):
-			configure_logging(os.environ["MAX_TERM_LOG_DIR"])
+		# Каталог лога передаёт родитель аргументом --log-dir (env в оверлее
+		# kitty может не дойти). Для совместимости и тестов учитываем и env.
+		sLogDir = None
+		if "--log-dir" in sys.argv[1:]:
+			nIdx = sys.argv.index("--log-dir")
+			if nIdx + 1 < len(sys.argv):
+				sLogDir = sys.argv[nIdx + 1]
+				# Убираем из argv, чтобы show_image по-прежнему видел файл
+				# в sys.argv[1], а --enlarged — в sys.argv[2:].
+				del sys.argv[nIdx:nIdx + 2]
+		if not sLogDir:
+			sLogDir = os.environ.get("MAX_TERM_LOG_DIR")
+		if not sLogDir:
+			# Родитель мог не передать каталог (kitten-оверлей не всегда
+			# пробрасывает аргументы/env). Падаем на стандартный каталог
+			# состояния, чтобы диагностику оверлея было где увидеть.
+			sLogDir = str(Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "max-term")
+		if sLogDir:
+			configure_logging(sLogDir)
 			bLogging = True
 		return show_image()
 	except Exception:
-		logging.getLogger(__name__).exception("Ошибка просмотра изображения")
+		logging.getLogger("max_term.image_preview").exception("Ошибка просмотра изображения")
 		return 1
 	finally:
 		if bLogging:

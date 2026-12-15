@@ -75,6 +75,20 @@ class CQRAuthTests(unittest.IsolatedAsyncioTestCase):
 		with self.assertRaisesRegex(TimeoutError, "проверка подтверждения QR"):
 			await self.flow.authenticate(self.app)
 
+	async def test_slow_request_near_expiry_does_not_abort_login(self):
+		# Если лимит запроса обрезан остатком жизни QR (dRequestTimeout < self.dRequestTimeout),
+		# медленный запрос не должен обрывать вход с TimeoutError: опрос продолжается,
+		# а при истечении жизни QR возвращается False (создаётся новый QR-код).
+		flow = CQRAuthFlow(self.qrProvider, self.passwordProvider, dRequestTimeout=10)
+		short = RequestQrResponse(expires_at=1, polling_interval=1, qr_link="private-qr-link", track_id="private-track", ttl=100)
+		async def slow(trackId):
+			await asyncio.sleep(0.2)
+			return CheckQrResponse.model_validate({"status": {"loginAvailable": True}})
+		auth = SimpleNamespace(request_qr=self.auth.request_qr, check_qr=AsyncMock(side_effect=slow))
+		app = SimpleNamespace(api=SimpleNamespace(auth=auth))
+		result = await flow.poll(app, short)
+		self.assertFalse(result)
+
 	async def test_confirmation_without_token_fails_explicitly(self):
 		self.auth.confirm_qr.return_value = CheckCodeResponse()
 		with self.assertRaisesRegex(RuntimeError, "не выдал токен"):

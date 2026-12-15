@@ -88,3 +88,13 @@ class CPhotoUploadTests(unittest.IsolatedAsyncioTestCase):
 	async def test_other_upload_types_keep_sdk_implementation(self):
 		await self.service.upload_file("file")
 		self.original.upload_file.assert_awaited_once_with("file")
+
+	async def test_invalid_photo_format_raises_upload_error_not_raw_valueerror(self):
+		# Сырой ValueError/None от validate_photo (+ некорректный формат) должен
+		# превращаться в понятный UploadError, а не утекать наверх.
+		self.set_url("https://upload.example/image?photoIds=id")
+		with patch.object(self.photo, "validate_photo", side_effect=ValueError("bad format")):
+			with self.assertRaises(UploadError) as error:
+				await self.service.upload_photo(self.photo)
+		self.assertIn("формат изображения", str(error.exception))
+		self.response.json.assert_not_awaited()

@@ -421,6 +421,24 @@ class CAccountReactionTests(unittest.IsolatedAsyncioTestCase):
 	async def test_sdk_reaction_event_waits_for_unknown_history_hydration_and_refreshes(self):
 		await self.run_sdk_incoming_hydration(race=True, history=True)
 
+	async def test_hydrate_ignores_stale_info_when_cached_reaction_is_newer(self):
+		# Прогоняем hydrate с версией истории, которая DREВНЕЕ кэшевой реакции
+		# пользователя (react уже инкрементил версию). Устаревший reaction_info
+		# из выборки не должен перетирать свежую реакцию, хранящуюся в кэше.
+		self.message.reactions, self.message.ownReaction = {"👍": 1}, "👍"
+		self.backend.reactionVersions[(1, "7")] = self.backend.nReactionVersion + 1
+		old = self.backend.nReactionVersion
+		converted = await self.backend.hydrate_reactions(
+			[wire("Текст", info({"👍": 2}, "❤️"))], 1, old)
+		self.assertEqual(converted[0].reactions, {"👍": 1})
+		self.assertEqual(converted[0].ownReaction, "👍")
+		# Для не кэшированного сообщения (нет в кэше) устаревший info применяется
+		# как раньше, версия не блокирует счётчики.
+		morning = SimpleNamespace(id=9, chat_id=1, sender=42, text="Другое",
+			time=1001, attaches=[], reaction_info=info({"🐶": 3}))
+		fresh = await self.backend.hydrate_reactions([morning], 1, old)
+		self.assertEqual(fresh[0].reactions, {"🐶": 3})
+
 
 class CReactionUITests(unittest.IsolatedAsyncioTestCase):
 	async def test_demo_add_switch_remove_and_bot_reports_unsupported(self):

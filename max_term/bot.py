@@ -24,7 +24,12 @@ class CBotBackend(CBackendBase):
 		async with self.session.request(sMethod, "https://platform-api2.max.ru" + sPath, params=params, json=body, allow_redirects=False) as response:
 			if response.status >= 300:
 				raise RuntimeError(f"MAX Bot API: HTTP {response.status}. Проверьте токен, доступ к чату и настройки Webhook.")
-			return await response.json()
+			try:
+				# content_type=None: не отвергать валидный JSON из-за нестандартного
+				# Content-Type (например text/plain), иначе классифицируем его как не-JSON.
+				return await response.json(content_type=None)
+			except (aiohttp.ContentTypeError, ValueError):
+				raise RuntimeError("MAX Bot API вернул ответ, отличный от JSON. Проверьте настройки Webhook и доступность API.") from None
 
 	def convert(self, message):
 		body = message.get("body") or {}

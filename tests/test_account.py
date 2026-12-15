@@ -1,4 +1,5 @@
 import os
+from collections import OrderedDict
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -561,6 +562,22 @@ class CAccountTests(unittest.IsolatedAsyncioTestCase):
 		self.backend.client.connect.assert_awaited_once()
 		self.assertEqual(self.backend.myUserId, 42)
 
+	async def test_reconnect_bounds_a_hanging_close(self):
+		import asyncio
+		# Закрытие транспорта при обрыве может зависнуть; reconnect не должен
+		# висеть на нём бесконечно (иначе монитор и все call_connected блокируются).
+		# Лимит close() ограничен, а reconnect прерывается TimeoutError.
+		self.backend.client = MagicMock()
+		async def hung_close():
+			await asyncio.sleep(3600)
+		self.backend.client.close = hung_close
+		self.backend.client.connect = AsyncMock()
+		self.backend.client.me = SimpleNamespace(contact=SimpleNamespace(id=42))
+		with patch("max_term.account.RECONNECT_CLOSE_TIMEOUT", 0.05):
+			with self.assertRaises(asyncio.TimeoutError):
+				await self.backend.reconnect()
+		self.backend.client.connect.assert_not_awaited()
+
 	async def test_reconnect_restores_online_status_chosen_by_f8(self):
 		self.backend.client = MagicMock()
 		self.backend.client.close = AsyncMock()
@@ -579,6 +596,38 @@ class CAccountTests(unittest.IsolatedAsyncioTestCase):
 		with self.assertRaises(ConnectionError):
 			await self.backend.send(-100, "Сообщение")
 		self.backend.client.send_message.assert_not_awaited()
+
+	async def test_call_connected_maps_transport_drop_to_connection_error(self):
+		# Операция сетевая: соединение оборвалось в момент запроса (транспорт
+		# бросил ConnectionError). call_connected должен дать канонический сигнал
+		# потери связи, а не «ошибку выполнения запроса».
+		self.backend.client = MagicMock()
+		self.backend.client.is_connected = True
+		async def operation():
+			raise ConnectionError("Соединение с MAX потеряно при отправке запроса.")
+		with self.assertRaisesRegex(ConnectionError, "Ожидайте восстановления связи"):
+			await self.backend.call_connected(operation)
+
+	async def test_call_connected_maps_offline_after_operation_to_connection_error(self):
+		# Операция упала по другой причине, но за это время соединение пропало
+		# (is_connected стало False) — это тоже обрыв, а не обычная ошибка запроса.
+		self.backend.client = MagicMock()
+		self.backend.client.is_connected = True
+		async def operation():
+			self.backend.client.is_connected = False
+			raise RuntimeError("сервер не ответил")
+		with self.assertRaisesRegex(ConnectionError, "Ожидайте восстановления связи"):
+			await self.backend.call_connected(operation)
+
+	async def test_call_connected_preserves_generic_error_when_still_connected(self):
+		# Нет обрыва (is_connected всё ещё True, исключение не ConnectionError) —
+		# исходная ошибка запроса должна дойти до вызывающего без переписывания.
+		self.backend.client = MagicMock()
+		self.backend.client.is_connected = True
+		async def operation():
+			raise RuntimeError("внутренняя ошибка")
+		with self.assertRaisesRegex(RuntimeError, "внутренняя ошибка"):
+			await self.backend.call_connected(operation)
 
 	async def test_monitor_retries_and_reports_recovered_connection(self):
 		self.backend.client = MagicMock()
@@ -626,3 +675,25 @@ class CAccountTests(unittest.IsolatedAsyncioTestCase):
 			self.assertEqual(message.sender, "Иван Петров")
 		finally:
 			await self.backend.close()
+
+	async def test_presence_and_username_caches_are_bounded(self):
+		# presence и userNames (в отличие от LRU-кэшей) не должны расти без границы
+		# в long-running сессии: свыше бюджета вытесняются записи по порядку вставки.
+		from max_term.account import MAX_PRESENCE, MAX_USERNAMES
+		self.assertIsInstance(self.backend.userNames, OrderedDict)
+		self.assertIsInstance(self.backend.presence, OrderedDict)
+		# presence (заполняем той же логикой, что on_presence/refresh_presence)
+		for n in range(MAX_PRESENCE + 50):
+			self.backend.presence[n] = {"status": 2}
+			self.backend._cap_cache(self.backend.presence, MAX_PRESENCE)
+		self.assertEqual(len(self.backend.presence), MAX_PRESENCE)
+		# старейшие вытеснены, поздние вставки остались
+		self.assertNotIn(0, self.backend.presence)
+		self.assertIn(MAX_PRESENCE + 49, self.backend.presence)
+		# userNames
+		for n in range(MAX_USERNAMES + 50):
+			self.backend.userNames[n] = f"Имя {n}"
+			self.backend._cap_cache(self.backend.userNames, MAX_USERNAMES)
+		self.assertEqual(len(self.backend.userNames), MAX_USERNAMES)
+		self.assertNotIn(0, self.backend.userNames)
+		self.assertIn(MAX_USERNAMES + 49, self.backend.userNames)

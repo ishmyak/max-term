@@ -1,5 +1,5 @@
 import asyncio
-from collections import deque, defaultdict
+from collections import deque, defaultdict, OrderedDict
 import os
 import logging
 from pathlib import Path
@@ -11,6 +11,19 @@ from .logging_setup import configure_sdk_logging
 
 
 logger = logging.getLogger(__name__)
+
+# Предел времени на client.close() при восстановлении связи. Закрытие может
+# зависнуть на «застрявшем» сокете/WebSocket; без лимита reconnect держал бы
+# connectionLock неограниченно, зависая на восстановлении и блокируя все
+# call_connected. При таймауте close() reconnect прерывается, а monitor
+# отступает с экспоненциальной задержкой и повторяет попытку.
+RECONNECT_CLOSE_TIMEOUT = 10
+
+# Бюджет кэшей контактов: без ограничения presence и userNames, заполняемые на
+# каждый увиденный контакт, в long-running сессии растут без границы. Свыше
+# лимита вытесняются записи, вставленные раньше всех (по порядку вставки).
+MAX_PRESENCE = 2000
+MAX_USERNAMES = 2000
 
 
 class CAccountBackend(CBackendBase):
@@ -32,13 +45,13 @@ class CAccountBackend(CBackendBase):
 		configure_sdk_logging()
 		self.seen = deque(maxlen=2000)
 		self.monitorTask = None
-		self.userNames = {}
+		self.userNames = OrderedDict()
 		self.myUserId = None
 		self.connectionLock = asyncio.Lock()
 		self.connectionHandler = None
 		self.bClosing = False
 		self.bOnlineDesired = None
-		self.presence = {}
+		self.presence = OrderedDict()
 		self.presenceCallback = None
 		self.botIds = set()
 		self.nameLock = asyncio.Lock()
@@ -74,7 +87,16 @@ class CAccountBackend(CBackendBase):
 				sReason = error.localized_message or error.message or error.error or "причина не указана"
 				sCode = " [" + error.error + "]" if error.error and error.error != sReason else ""
 				raise RuntimeError("MAX отклонил изменение реакции: " + sReason + sCode) from error
-			except Exception:
+			except Exception as error:
+				# Соединение могло оборваться не только до, но и во время запроса
+				# (TOCTOU): даже если стартовая проверка is_connected прошла, транспорт
+				# бросит ConnectionError либо is_connected станет False. Такой обрыв не
+				# должен выглядеть как обычная «ошибка запроса» — транслируем его в
+				# единый понятный сигнал для UI, что связь потеряна и клиент
+				# восстанавливается. При закрытии приложения (bClosing) не трогаем.
+				if not self.bClosing and (isinstance(error, ConnectionError) or not self.client.is_connected):
+					logger.warning("Соединение с MAX потеряно во время запроса: %s: %s", type(error).__name__, error)
+					raise ConnectionError("Соединение с MAX потеряно. Ожидайте восстановления связи.") from error
 				logger.exception("Ошибка выполнения запроса MAX")
 				raise
 
@@ -224,6 +246,7 @@ class CAccountBackend(CBackendBase):
 		@self.client.on_presence()
 		async def on_presence(event, client):
 			self.presence[event.user_id] = {"seen": event.presence.seen, "status": event.presence.status}
+			self._cap_cache(self.presence, MAX_PRESENCE)
 			if self.presenceCallback is not None:
 				try:
 					self.presenceCallback(event.user_id)
@@ -235,7 +258,7 @@ class CAccountBackend(CBackendBase):
 			async with self.reactionSyncLock:
 				nVersion = self.nReactionVersion
 				await self.load_names(list(self.reply_senders([message])))
-				converted = await self.hydrate_reactions([message], message.chat_id)
+				converted = await self.hydrate_reactions([message], message.chat_id, nVersion)
 				message = self.cache_message(converted[0], nVersion)
 			await self.deliver(message)
 
@@ -293,7 +316,7 @@ class CAccountBackend(CBackendBase):
 
 	async def reconnect(self):
 		async with self.connectionLock:
-			await self.client.close()
+			await asyncio.wait_for(self.client.close(), RECONNECT_CLOSE_TIMEOUT)
 			await asyncio.wait_for(self.client.connect(), 40)
 			if not self.client.is_connected or self.client.me is None:
 				raise ConnectionError("MAX не вернул профиль при восстановлении связи.")
@@ -354,7 +377,7 @@ class CAccountBackend(CBackendBase):
 		from pymax.types.domain.message import ReactionInfo
 		return ReactionInfo(counters=[], your_reaction=None)
 
-	async def hydrate_reactions(self, messages, chatId):
+	async def hydrate_reactions(self, messages, chatId, nVersion=None):
 		converted = []
 		missing = []
 		for source in messages:
@@ -364,8 +387,13 @@ class CAccountBackend(CBackendBase):
 				message.reactions = dict(cached.reactions)
 				message.ownReaction = cached.ownReaction
 			info = getattr(source, "reaction_info", None)
+			# Устаревшее reaction_info из выборки истории не должно перетирать
+			# свежую реакцию пользователя (версия кэша новее обрабатываемой):
+			# тогда локальные реакции остаются из кэша, а для новых сообщений
+			# (нет в кэше) версия не важна и применяем всегда.
 			if info is not None:
-				self.merge_reactions(message, info)
+				if cached is None or nVersion is None or self.reactionVersions.get((message.chatId, message.id), 0) <= nVersion:
+					self.merge_reactions(message, info)
 			if not {"counters", "your_reaction"} <= self.reaction_fields(info):
 				missing.append(message)
 			converted.append(message)
@@ -545,6 +573,7 @@ class CAccountBackend(CBackendBase):
 				presence = (response.payload or {}).get("presence") or {}
 				for sUserId, dData in presence.items():
 					self.presence[int(sUserId)] = dict(dData)
+					self._cap_cache(self.presence, MAX_PRESENCE)
 			except Exception as error:
 				logger.warning("Не удалось обновить присутствие контактов: %s", error)
 
@@ -554,6 +583,17 @@ class CAccountBackend(CBackendBase):
 		if not dData:
 			return False
 		return dData.get("status") not in (None, 0)
+
+	@staticmethod
+	def _cap_cache(dCache, nMax):
+		"""Ограничить кэш сверху, вытесняя записи, вставленные раньше всех.
+
+		Presence и имена пользователей используются только через .get()/in, поэтому
+		порядок вставки (OrderedDict) достаточно держать по времени появления, чтобы
+		не допустить неограниченного роста в long-running сессии.
+		"""
+		while len(dCache) > nMax:
+			dCache.popitem(last=False)
 
 	def cache_names(self, users):
 		for user in users:
@@ -566,6 +606,7 @@ class CAccountBackend(CBackendBase):
 				sName = (name.name or " ".join(part for part in (name.first_name, name.last_name) if part)).strip()
 				if sName:
 					self.userNames[user.id] = sName
+					self._cap_cache(self.userNames, MAX_USERNAMES)
 					break
 
 	def is_bot(self, userId):
@@ -577,7 +618,7 @@ class CAccountBackend(CBackendBase):
 			nHistoryVersion = self.nReactionVersion
 			messages = await self.call_connected(lambda: self.client.fetch_history(chat_id=chatId, backward=nCount))
 			await self.load_names(list(self.reply_senders(messages)))
-			converted = await self.hydrate_reactions(messages, chatId)
+			converted = await self.hydrate_reactions(messages, chatId, nHistoryVersion)
 			return sorted((self.cache_message(message, nHistoryVersion) for message in converted), key=lambda message: message.timestamp)
 
 	@staticmethod

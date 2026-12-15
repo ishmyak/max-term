@@ -6,6 +6,8 @@ from pymax.auth.providers import ConsolePasswordProvider, ConsoleQrHandler
 from pymax.exceptions import ApiError
 from pydantic import ValidationError
 
+from .logging_setup import protect_secret
+
 
 class CQRAuthFlow:
 	def __init__(self, qrProvider=None, passwordProvider=None, nMaxQRCodes=3, dRequestTimeout=20):
@@ -14,9 +16,12 @@ class CQRAuthFlow:
 		self.nMaxQRCodes = nMaxQRCodes
 		self.dRequestTimeout = dRequestTimeout
 
-	async def request(self, operation, sStage):
+	async def request(self, operation, sStage, dTimeout=None):
+		# dTimeout позволяет уполномочить конкретный запрос таймаутом, отличным
+		# от значения по умолчанию (например, не превышающим жизнь QR-кода).
+		dTimeout = self.dRequestTimeout if dTimeout is None else dTimeout
 		try:
-			return await asyncio.wait_for(operation, self.dRequestTimeout)
+			return await asyncio.wait_for(operation, dTimeout)
 		except asyncio.TimeoutError as error:
 			raise TimeoutError(f"MAX не ответил: {sStage}. Проверьте прокси и повторите запуск.") from error
 		except ValidationError as error:
@@ -43,6 +48,9 @@ class CQRAuthFlow:
 				sToken = await self.check_password(app, result.password_challenge)
 			if not sToken:
 				raise RuntimeError("MAX подтвердил QR, но не выдал токен входа. Перезапустите клиент и повторите вход.")
+			# Маскируем токен в логах (аналогично токену бота в cli.py), чтобы он
+			# не утёк случайно в диагностический лог или трейсбек.
+			protect_secret(sToken)
 			print("Авторизация получена. Сохраняю сессию и загружаю профиль…", flush=True)
 			return AuthResult(token=sToken)
 		raise RuntimeError(f"Вход не подтверждён после {self.nMaxQRCodes} QR-кодов. Запустите клиент заново и подтвердите вход в приложении MAX.")
@@ -57,11 +65,20 @@ class CQRAuthFlow:
 			if loop.time() >= dNextStatus:
 				print(f"Ожидаю подтверждения на телефоне · QR действителен ещё {max(1, int(dRemaining))} с.", flush=True)
 				dNextStatus = loop.time() + 15
+			# Таймаут отдельного запроса не должен превышать время жизни QR: иначе
+			# медленный запрос на границе жизни QR аварийно обрывал бы вход (ранее
+			# здесь был безусловный raise). Если лимит обрезан остатком жизни QR
+			# (dRequestTimeout < self.dRequestTimeout), таймаут означал «запрос не
+			# успел до истечения QR» — продолжаем опрос. Полный таймаут запроса
+			# (лимит не усекался) — это сбой сети, прерываем с понятным текстом.
+			dRequestTimeout = min(self.dRequestTimeout, dRemaining)
+			if dRequestTimeout <= 0:
+				return False
 			try:
-				response = await asyncio.wait_for(self.request(app.api.auth.check_qr(qr.track_id), "проверка подтверждения QR"), dRemaining)
-			except asyncio.TimeoutError:
-				if loop.time() >= dDeadline:
-					return False
+				response = await self.request(app.api.auth.check_qr(qr.track_id), "проверка подтверждения QR", dRequestTimeout)
+			except TimeoutError:
+				if dRequestTimeout < self.dRequestTimeout:
+					continue
 				raise
 			if response.status.login_available:
 				return True

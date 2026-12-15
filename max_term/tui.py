@@ -1288,6 +1288,19 @@ class CTerminal:
 		self.sThemeMode = self.sThemeModeDraft
 		self.save_theme_config()
 		self.close_theme_picker()
+		# Цвет фона/текста терминала могли поменяться: сбрасываем кэш цветов и
+		# перегенерированные миниатюры, иначе превью под старый фон станут
+		# малозаметными после переключения темы (F7).
+		if self.imageViewer is not None:
+			self.imageViewer.thumbnailColors = None
+			self.imageViewer.thumbnails.clear()
+			if self.thumbnails:
+				self.thumbnails.clear()           # снять старые превью с экрана (a=d)
+				self.thumbnails.images.clear()    # base64-данные перерисуются под новую тему
+				self.thumbnails.uploaded.clear()
+				self.thumbnails.pending.clear()
+				self.thumbnails.failed.clear()
+				self.thumbnails.nLayoutVersion += 1
 		self.set_status(f"Тема: {sName} · {THEME_MODES[self.sThemeMode]}")
 
 	async def run_script(self, sName):
@@ -1582,11 +1595,19 @@ class CTerminal:
 		Первое срабатывание — сразу, чтобы список обновился без F5.
 		"""
 		while True:
-			userIds = [chat.nContactId for chat in self.chats.values()
-				if chat.nContactId is not None and not self.backend.is_bot(chat.nContactId)]
-			if userIds:
-				await self.backend.refresh_presence(userIds)
-				self.app.invalidate()
+			# Разовый сбой опроса (обрыв/глюк сети, временный сбой внутреннего
+			# API и т.п.) не должен глушить фоновую задачу навсегда: логируем
+			# с трассировкой и продолжаем следующий цикл. Сон вынесен из try,
+			# чтобы штатная отмена задачи (CancelledError) всегда пробрасывалась
+			# и задача завершалась корректно в finally.
+			try:
+				userIds = [chat.nContactId for chat in self.chats.values()
+					if chat.nContactId is not None and not self.backend.is_bot(chat.nContactId)]
+				if userIds:
+					await self.backend.refresh_presence(userIds)
+					self.app.invalidate()
+			except Exception:
+				logger.exception("Неожиданная ошибка опроса присутствия контактов")
 			await asyncio.sleep(PRESENCE_POLL_SECONDS)
 
 	def set_status(self, sText):
@@ -1604,7 +1625,7 @@ class CTerminal:
 		ordered = sorted(self.messages[chatId].values(), key=lambda message: message.timestamp)
 		self.messages[chatId] = {message.id: message for message in ordered[-500:]}
 
-	def render_history(self, bScrollToEnd=False):
+	def render_history(self, bScrollToEnd=False, bFollowNew=False):
 		messages = self.messages.get(self.chatId, {})
 		cell = self.thumbnails.cell_size() if self.thumbnails else None
 		layout = build_history(
@@ -1629,7 +1650,14 @@ class CTerminal:
 		sText = layout.text
 		nPosition = self.history.buffer.cursor_position
 		bAtEnd = nPosition == len(self.history.text)
-		nPosition = len(sText) if bScrollToEnd or bAtEnd else min(nPosition, len(sText))
+		# При принудительном скролле (send/первое открытие) всегда идём в конец.
+		# При новом сообщении (bFollowNew) вниз — только если пользователь уже
+		# внизу: если он прокрутил историю вверх, не вырываем строку из-под
+		# чтения (задача 12); иначе сохраняем позицию.
+		if bAtEnd or (bScrollToEnd and not bFollowNew):
+			nPosition = len(sText)
+		else:
+			nPosition = min(nPosition, len(sText))
 		self.history.buffer.set_document(Document(sText, nPosition), bypass_readonly=True)
 		self.app.invalidate()
 
@@ -1686,7 +1714,7 @@ class CTerminal:
 			self.chats = {chat.id: chat, **{key: item for key, item in self.chats.items() if key != chat.id}}
 			self.nHighlighted = next((nIndex for nIndex, item in enumerate(self.visible_chats()) if item.id == highlightedId), 0)
 		if message.chatId == self.chatId:
-			self.render_history(bNew)
+			self.render_history(bNew, bFollowNew=True)
 		elif bNew:
 			self.unread[message.chatId] += 1
 		self.app.invalidate()
@@ -1698,7 +1726,11 @@ class CTerminal:
 		self.set_status("Обновление списка чатов…")
 		try:
 			chats = await self.backend.list_chats()
-			self.chats.update({chat.id: chat for chat in chats})
+			# Заменяем список целиком: чаты, которых больше нет на сервере
+			# (удалены/потерян доступ), убираем из сайдбара. Мерж через
+			# .update() оставлял бы их навсегда, а open_chat по такому чату
+			# падал бы с «Чат не найден».
+			self.chats = {chat.id: chat for chat in chats}
 			self.set_status(f"Чатов: {len(self.chats)} · Выберите чат слева")
 			userIds = [chat.nContactId for chat in chats if chat.nContactId]
 			if userIds:
@@ -1709,10 +1741,18 @@ class CTerminal:
 		finally:
 			self.bRefreshing = False
 
-	async def open_chat(self, chatId, nCount=50):
+	async def open_chat(self, chatId, nCount=50, bScrollToEnd=None):
 		if chatId not in self.chats:
 			raise ValueError("Чат не найден")
-		if self.chatId != chatId:
+		# Первым открытием считаем переключение на другой чат. Повторный вызов
+		# на уже открытый чат (например F4 — догрузка истории) происходит при
+		# том же chatId, и тогда автопрокрутку вниз включать нельзя: пользователь
+		# мог прокрутить историю вверх и позиция чтения не должна сбрасываться.
+		# Параметр bScrollToEnd=None — авто (вниз только при первом открытии);
+		# True/False задают принудительно.
+		bFirstOpen = self.chatId != chatId
+		bScroll = bFirstOpen if bScrollToEnd is None else bScrollToEnd
+		if bFirstOpen:
 			self.reactionSelector = None
 			self.replyTarget = None
 			if self.chatId is not None:
@@ -1721,11 +1761,11 @@ class CTerminal:
 			self.composer.text = self.drafts.get(chatId, "")
 			self.composer.buffer.cursor_position = len(self.composer.text)
 		if chatId in self.loading:
-			self.render_history(True)
+			self.render_history(bScroll)
 			self.focus_composer()
 			return
 		self.loading.add(chatId)
-		self.render_history(True)
+		self.render_history(bScroll)
 		self.focus_composer()
 		self.set_status("Загрузка истории…")
 		try:
@@ -1738,7 +1778,7 @@ class CTerminal:
 		finally:
 			self.loading.discard(chatId)
 			if self.chatId == chatId:
-				self.render_history(True)
+				self.render_history(bScroll)
 
 	async def send_message(self):
 		if self.bAttaching:
@@ -1787,10 +1827,14 @@ class CTerminal:
 
 	async def restore_chat(self):
 		await self.refresh_chats()
+		# После переподключения история перезагружается заново с сервера —
+		# это фактически новое открытие чата (self.ready сброшен в
+		# connection_changed), поэтому корректно начать чтение со свежих
+		# сообщений: явно указываем автопрокрутку вниз.
 		if self.chatId in self.chats:
-			await self.open_chat(self.chatId)
+			await self.open_chat(self.chatId, bScrollToEnd=True)
 		elif self.chats:
-			await self.open_chat(next(iter(self.chats)))
+			await self.open_chat(next(iter(self.chats)), bScrollToEnd=True)
 
 	async def run(self):
 		self.errorTask = asyncio.create_task(self.watch_errors(get_error_revision()))

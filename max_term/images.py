@@ -1,4 +1,5 @@
 import asyncio
+from collections import OrderedDict
 import hashlib
 import logging
 import os
@@ -16,10 +17,32 @@ import aiohttp
 from .logging_setup import get_log_path
 
 
+# Отдельный логгер для скачивания вложений: диагностика прокси/CDN.
+logger = logging.getLogger(__name__)
+
+
+def _download_label(sUrl):
+	"""Безопасная метка для логов: схема://хост + путь (без query-токенов)."""
+	try:
+		parts = urlsplit(str(sUrl))
+		if not parts.hostname:
+			# Не-URL/служебная строка: оставляем как есть без query (по обрезке на ?).
+			return str(sUrl).split("?", 1)[0]
+		sPort = (":" + str(parts.port)) if parts.port else ""
+		return f"{parts.scheme}://{parts.hostname.lower()}{sPort}{parts.path}"
+	except Exception:
+		return str(sUrl).split("?", 1)[0]
+
+
 MAX_DOWNLOAD = 32 * 1024 * 1024
 MAX_PREVIEW = 10 * 1024 * 1024
 MAX_VIDEO = 2 * 1024 * 1024 * 1024
 MAX_FILE = 4 * 1024 * 1024 * 1024
+# Бюджет кэшей вложений (по количеству записей). Без лимита self.files и
+# self.thumbnails, заполняемые на каждый уникальный URL, в медиа-насыщенных
+# чатах растут без границы (PNG-миниатюра занимает до 128 КБ). Свыше лимита
+# вытесняются записи, которые не использовались дольше всех (LRU).
+MAX_CACHED_IMAGES = 256
 # CDN MAX выдаёт видеоссылку с подписью под srcAg=CHROME и отвечает 400
 # на не-браузерный User-Agent (aiohttp/по умолчанию "Python/3.11 aiohttp/…").
 CHROME_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -52,13 +75,24 @@ class CImageViewer:
 		self.sProxy = sProxy
 		self.context = ssl.create_default_context(cafile=sCaFile)
 		self.directory = tempfile.TemporaryDirectory(prefix="max-term-images-")
-		self.files = {}
-		self.thumbnails = {}
+		self.files = OrderedDict()
+		self.thumbnails = OrderedDict()
 		self.thumbnailColors = None
 		self._videoKittyVo = None
 		self.downloads = Path.home() / "Downloads"
 		self.lock = asyncio.Lock()
 		self._downloadLock = asyncio.Lock()
+
+	@staticmethod
+	def _cache_touch(cache, key):
+		"""Пометить запись в LRU-кэше недавно использованной."""
+		cache.move_to_end(key)
+
+	@staticmethod
+	def _cache_prune(cache):
+		"""Ограничить LRU-кэш сверху бюджетом, вытесняя давние записи."""
+		while len(cache) > MAX_CACHED_IMAGES:
+			cache.popitem(last=False)
 
 	async def run_process(self, *args):
 		process = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
@@ -84,11 +118,13 @@ class CImageViewer:
 		kwargs = {"proxy": self.sProxy, "ssl": self.context}
 		if bChromeAgent:
 			kwargs["headers"] = {"User-Agent": CHROME_USER_AGENT}
+		logger.info("Скачиваю %s: %s прокси=%s", sItem, _download_label(sUrl), self.sProxy or "(env)")
 		try:
 			async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=nTimeout), trust_env=True) as session:
 				async with session.get(sUrl, **kwargs) as response:
 					if response.url.scheme != "https":
 						raise ValueError(f"Скачивание {sItem} перенаправлено на незащищённый адрес.")
+					logger.info("Скачивание %s: HTTP %s по %s (лимит %s байт)", sItem, response.status, _download_label(str(response.url)), nMaxBytes)
 					if response.status != 200:
 						raise RuntimeError(f"Не удалось скачать {sItem}: HTTP {response.status}. Обновите историю чата.")
 					if response.content_length is not None and response.content_length > nMaxBytes:
@@ -104,11 +140,26 @@ class CImageViewer:
 							if nSize > nMaxBytes:
 								raise ValueError(sLimitText)
 							stream.write(chunk)
+					logger.info("Скачивание %s завершено: %s байт в %s", sItem, nSize, pDestination)
 		except (aiohttp.ClientError, asyncio.TimeoutError) as error:
 			pDestination.unlink(missing_ok=True)
+			# Диагностика разрыва сети/прокси: класс исключения, HTTP-статус
+			# (для 407/4xx) и целевой хост (запрос, на который ответил прокси/CDN).
+			nStatus = getattr(error, "status", None)
+			sErrUrl = getattr(error, "request_info", None)
+			sErrReal = getattr(sErrUrl, "real_url", None) if sErrUrl is not None else None
+			logger.warning("Не удалось скачать %s: %s (статус=%s, реальный url=%s), метка=%s",
+				sItem, type(error).__name__, nStatus,
+				_download_label(str(sErrReal)) if sErrReal else None, _download_label(sUrl))
 			raise RuntimeError(f"Не удалось скачать {sItem}. Проверьте сеть и обновите историю чата.") from error
+		except asyncio.CancelledError:
+			# Отмена скачивания (закрытие приложения/тайм-аут извне) не должна
+			# оставлять частичный файл: чистим и пробрасываем отмену.
+			pDestination.unlink(missing_ok=True)
+			raise
 		except Exception:
 			pDestination.unlink(missing_ok=True)
+			logger.warning("Ошибка скачивания %s: %s", sItem, _download_label(sUrl), exc_info=True)
 			raise
 
 	async def download(self, sUrl, pDestination):
@@ -121,6 +172,7 @@ class CImageViewer:
 		async with self.lock:
 			pCached = self.files.get(image.url)
 			if pCached and pCached.is_file():
+				self._cache_touch(self.files, image.url)
 				return pCached
 			sKey = hashlib.sha256(image.url.encode()).hexdigest()
 			pSource = Path(self.directory.name) / (sKey + ".download")
@@ -134,7 +186,7 @@ class CImageViewer:
 				if pSource.stat().st_size > MAX_PREVIEW or sFormat in ("tiff", "heic", "avif"):
 					if not shutil.which("convert"):
 						raise RuntimeError("Для большой картинки или этого формата требуется ImageMagick (convert).")
-					nCode, _, _ = await self.run_process("convert", "-limit", "memory", "128MiB", "-limit", "map", "256MiB",
+					nCode, _, _ = await self.run_process("convert", "-limit", "memory", "128MiB", "-limit", "map", "256MiB", "-limit", "disk", "128MiB",
 						f"{sFormat}:{pSource}[0]", "-resize", "1600x1600>", "-strip", str(pPreview))
 					if nCode or not pPreview.is_file() or not pPreview.stat().st_size or pPreview.stat().st_size > MAX_PREVIEW:
 						raise RuntimeError("Не удалось подготовить уменьшенное изображение для kitty.")
@@ -143,6 +195,8 @@ class CImageViewer:
 					pPreview = pSource.with_suffix("." + sFormat)
 					pSource.replace(pPreview)
 				self.files[image.url] = pPreview
+				self._cache_touch(self.files, image.url)
+				self._cache_prune(self.files)
 				return pPreview
 			finally:
 				pSource.unlink(missing_ok=True)
@@ -172,13 +226,14 @@ class CImageViewer:
 		pSource = await self.prepare(image)
 		async with self.lock:
 			if image.url in self.thumbnails:
+				self._cache_touch(self.thumbnails, image.url)
 				return self.thumbnails[image.url]
 			if not shutil.which("convert"):
 				raise RuntimeError("Для миниатюр требуется ImageMagick (convert).")
 			sDark, sLight = await self.thumbnail_colors()
 			pThumbnail = Path(self.directory.name) / (hashlib.sha256(image.url.encode()).hexdigest() + "-thumb.png")
 			try:
-				nCode, _, _ = await self.run_process("convert", "-limit", "memory", "128MiB", "-limit", "map", "256MiB",
+				nCode, _, _ = await self.run_process("convert", "-limit", "memory", "128MiB", "-limit", "map", "256MiB", "-limit", "disk", "128MiB",
 					str(pSource) + "[0]", "-auto-orient", "-thumbnail", "160x160!", "-colorspace", "Gray", "-colorspace", "sRGB",
 					"+level-colors", sDark + "," + sLight, "-strip", "PNG:" + str(pThumbnail))
 				if nCode or not pThumbnail.is_file() or not 0 < pThumbnail.stat().st_size <= 128 * 1024:
@@ -189,7 +244,10 @@ class CImageViewer:
 					# рисует -draw с отрицательными координатами, поэтому центр
 					# и размер бейджа считаем от фактического размера миниатюры.
 					with pThumbnail.open("rb") as stream:
-						nWidth, nHeight = struct.unpack(">II", stream.read(24)[16:24])
+						sHeader = stream.read(24)
+						if len(sHeader) < 24:
+							raise RuntimeError("Слишком короткий PNG-заголовок миниатюры видео")
+						nWidth, nHeight = struct.unpack(">II", sHeader[16:24])
 					dScale = min(1.0, nWidth / 52, nHeight / 28)
 					nBw, nBh = max(1, round(52 * dScale)), max(1, round(28 * dScale))
 					nX1, nY1 = nWidth // 2 - nBw // 2, nHeight // 2 - nBh // 2
@@ -206,6 +264,8 @@ class CImageViewer:
 				if image_format(data) != "png":
 					raise RuntimeError("Не удалось подготовить PNG-миниатюру.")
 				self.thumbnails[image.url] = data
+				self._cache_touch(self.thumbnails, image.url)
+				self._cache_prune(self.thumbnails)
 				return data
 			finally:
 				pThumbnail.unlink(missing_ok=True)
@@ -235,6 +295,10 @@ class CImageViewer:
 		try:
 			await self._download(sUrl, pDestination, "файл", MAX_FILE,
 				"Файл больше 4 ГиБ; скачивание остановлено.", 600, bChromeAgent=True, bPrivate=False)
+		except asyncio.CancelledError:
+			# Отмена не должна оставлять зарезервированный пустой файл в Downloads.
+			pDestination.unlink(missing_ok=True)
+			raise
 		except Exception:
 			pDestination.unlink(missing_ok=True)
 			raise
@@ -312,11 +376,15 @@ class CImageViewer:
 		# влево, 2 — вправо (см. image_preview.navigation_code), поэтому
 		# ожидание не ограничено таймаутом: картинку можно смотреть сколько угодно.
 		args = ["kitten", "@", "launch", "--wait-for-child-to-exit", "--type=overlay", "--cwd=current"]
-		if get_log_path():
-			args.extend(["--env", "MAX_TERM_LOG_DIR=" + str(get_log_path().parent)])
-		args.extend([sys.executable, "-m", "max_term.image_preview", str(pImage)])
+		# Каталог диагностического лога передаётся аргументом (не env): kitten
+		# с --type=overlay н влjгуа не пробрасывает --env вложенному процессу,
+		# а аргументы после "--" доходят гарантированно (как --enlarged).
+		sLogDir = str(get_log_path().parent) if get_log_path() else os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state")) + "/max-term"
+		args.extend([sys.executable, "-m", "max_term.image_preview", "--log-dir", sLogDir, str(pImage)])
 		if bEnlarged:
 			args.append("--enlarged")
+		logger.info("Открываю оверлей изображения %s (байт=%s, enlarged=%s, log_dir=%s)",
+			pImage.name, pImage.stat().st_size if pImage.is_file() else -1, bEnlarged, sLogDir)
 		process = await asyncio.create_subprocess_exec(*args,
 			stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
 		try:
@@ -335,13 +403,24 @@ class CImageViewer:
 			nCode = int(sFirst)
 		except ValueError:
 			nCode = process.returncode
+		# Диагностика запуска оверлея: код выхода image_preview и первые
+		# строки его stdout — так видно, реально ли запустился процесс или
+		# упал на старте (тогда код 1 маскируется под листание влево).
+		logger.info("Оверлей завершился: nCode=%s process.returncode=%s stdout_first=%r",
+			nCode, process.returncode, sFirst[:80])
 		# Коды 1/2 оверлей использует для листания (см. navigation_code),
 		# поэтому код выхода сам по себе не признак ошибки: kitten-клиент
 		# при сбое управления пишет диагноз в stderr, при штатном
 		# завершении оверлея stderr пуст.
+		sStderr = stderr.decode("utf-8", errors="replace") if stderr else ""
+		# Диагностика оверлея (image_preview пишет свои строки в stderr) всегда
+		# попадает в главный лог — даже при штатном листании, чтобы отследить
+		# пустую отрисовку.
+		if sStderr.strip():
+			logger.info("Диагностика оверлея stderr: %s", sStderr[:2000])
 		if nCode not in (0, 1, 2) or (nCode != 0 and stderr.strip()):
-			logging.getLogger(__name__).error("Не удалось открыть оверлей kitty: код=%s stderr=%s", nCode, stderr.decode("utf-8", errors="replace"))
-			sError = stderr.decode(errors="replace").lower()
+			logger.error("Не удалось открыть оверлей kitty: код=%s stderr=%s", nCode, sStderr)
+			sError = sStderr.lower()
 			if any(sTerm in sError for sTerm in ("remote control", "socket", "connect", "tty")):
 				raise RuntimeError(REMOTE_CONTROL_HINT)
 			raise RuntimeError("kitty не смог открыть изображение поверх чата.")

@@ -60,7 +60,7 @@ class CImagePreviewTests(unittest.IsolatedAsyncioTestCase):
 			self.assertEqual(main(), 2)
 			run.assert_called_once_with(
 				["kitten", "icat", "--stdin=no", "--place", "72x18@24x6", "image '; touch unwanted.png"],
-				stderr=subprocess.PIPE)
+				stderr=subprocess.PIPE, timeout=60)
 			create.assert_not_called()
 
 	def test_image_place_is_60_percent_screen_proportional_and_centered(self):
@@ -80,7 +80,7 @@ class CImagePreviewTests(unittest.IsolatedAsyncioTestCase):
 			self.assertEqual(main(), 2)
 			run.assert_called_once_with(
 				["kitten", "icat", "--stdin=no", "--place", "72x36@14x7", "sample.png"],
-				stderr=subprocess.PIPE)
+				stderr=subprocess.PIPE, timeout=60)
 
 	def test_navigation_code_maps_directions_to_overlay_exit_codes(self):
 		self.assertEqual(navigation_code(None), 0)

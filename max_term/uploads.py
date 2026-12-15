@@ -29,9 +29,12 @@ class CPhotoUploadService:
 			sPhotoId = photoIds[0] if photoIds else None
 		except (TypeError, ValueError, KeyError):
 			raise UploadError("MAX вернул некорректный адрес загрузки изображения.") from None
-		photoData = photo.validate_photo()
-		if not photoData:
-			raise UploadError("Не удалось определить формат изображения.")
+		try:
+			photoData = photo.validate_photo()
+			if not photoData:
+				raise UploadError("Не удалось определить формат изображения.")
+		except (TypeError, ValueError, KeyError):
+			raise UploadError("Не удалось определить формат изображения.") from None
 		photoBytes = await photo.read()
 		form = aiohttp.FormData()
 		form.add_field("file", photoBytes, filename="image." + photoData[0], content_type=photoData[1])

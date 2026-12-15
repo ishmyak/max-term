@@ -1,8 +1,9 @@
 import asyncio
 import struct
+import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from prompt_toolkit.document import Document
 
@@ -85,7 +86,8 @@ class CThumbnailTests(unittest.IsolatedAsyncioTestCase):
 		self.assertIn(self.image.url, self.renderer.failed)
 		self.assertNotIn(self.image.url, self.renderer.images)
 		self.assertNotIn(self.image.url, self.renderer.pending)
-		# Повторный рендер больше не пытается грузить сломанное превью.
+		# Повторный рендер в пределах интервала ретрая (THUMBNAIL_RETRY_SECONDS)
+		# не пытается грузить упавшее превью, чтобы не дёргать сеть на каждом кадре.
 		self.renderer.render(self.window, self.document, self.rows)
 		self.load.assert_awaited_once_with(self.image)
 		self.assertEqual(self.commands(), "")
@@ -128,3 +130,75 @@ class CThumbnailTests(unittest.IsolatedAsyncioTestCase):
 		self.assertTrue(commands[1].startswith("\x1b_Gq=2,m=0;"))
 		for sCommand in commands:
 			self.assertLessEqual(len(sCommand.split(";", 1)[1][:-2]), 4096)
+
+	async def test_image_cache_is_bounded_and_evicts_least_recently_used(self):
+		# Свыше лимита кэш миниатюр вытесняет давно не использованные записи,
+		# чтобы base64-данные не накапливались без границы в медиа-чате.
+		bFirst, bSecond, bThird = self.image, CImage("https://cdn.example/b.png"), CImage("https://cdn.example/c.png")
+		with patch("max_term.thumbnails.THUMBNAIL_MAX_IMAGES", 2):
+			await self.renderer.prepare(bFirst)     # первая — самая старая
+			await self.renderer.prepare(bSecond)
+			await self.renderer.prepare(bThird)     # превышение лимита → вытеснение первой
+		self.assertIn(bSecond.url, self.renderer.images)
+		self.assertIn(bThird.url, self.renderer.images)
+		self.assertNotIn(bFirst.url, self.renderer.images)
+		# '+' touch: обращение к записи делает её актуальной (LRU-порядок не ломается).
+		self.renderer._touch(bSecond.url)
+		self.assertEqual(list(self.renderer.images), [bThird.url, bSecond.url])
+
+	async def test_evicted_thumbnail_releases_terminal_slot_and_stays_consistent(self):
+		# Вытеснение отображаемой миниатюры снимает её с экрана (команда a=d)
+		# и убирает id из uploaded/displayed, не оставляя мёртвых записей.
+		with patch("max_term.thumbnails.THUMBNAIL_MAX_IMAGES", 1):
+			await self.renderer.prepare(self.image)   # единственная запись
+			self.renderer.render(self.window, self.document, self.rows)  # отображена
+			nId = self.renderer.images[self.image.url][0]
+			self.assertIn(nId, self.renderer.displayed)
+			self.app.output.reset_mock()
+			other = CImage("https://cdn.example/other.png")
+			await self.renderer.prepare(other)         # вытеснение первой
+			self.assertNotIn(self.image.url, self.renderer.images)
+			self.assertNotIn(nId, self.renderer.displayed)
+			self.assertNotIn(nId, self.renderer.uploaded)
+			self.assertIn(f"a=d,d=i,i={nId},q=2", self.commands())
+
+	async def test_failed_thumbnail_retries_after_interval_instead_of_forever(self):
+		# Упавшая из-за временного сбоя миниатюра не должна пропадать навсегда:
+		# сразу после сбоя ретрай ещё ждёт интервал, а по истечении
+		# THUMBNAIL_RETRY_SECONDS загрузка возобновляется.
+		self.load = AsyncMock(side_effect=[RuntimeError("offline"), b"\x89PNG\r\n\x1a\n" + bytes(8) + struct.pack(">II", 160, 80)])
+		self.renderer = CThumbnailRenderer(self.app, self.load)
+		self.renderer.render(self.window, self.document, self.rows)
+		await asyncio.sleep(0)
+		self.assertIn(self.image.url, self.renderer.failed)
+		self.load.assert_awaited_once_with(self.image)
+		self.app.output.reset_mock()
+		# Сразу после сбоя ретрай ещё запрещён (интервал не истёк).
+		self.renderer.render(self.window, self.document, self.rows)
+		self.load.assert_awaited_once()
+		self.assertEqual(self.commands(), "")
+		# Откатываем время последней попытки в прошлое — ретрай разрешён.
+		self.renderer.failed[self.image.url] = time.monotonic() - 60
+		self.renderer.render(self.window, self.document, self.rows)
+		await asyncio.sleep(0)
+		self.assertEqual(self.load.await_count, 2)
+		self.assertNotIn(self.image.url, self.renderer.failed)
+		self.assertIn(self.image.url, self.renderer.images)
+
+	async def test_successful_load_clears_previous_failure(self):
+		# Успешная загрузка сбрасывает отметку failed, чтобы при будущем сбое
+		# таймер ретрая начинался заново для этого URL.
+		self.renderer.failed[self.image.url] = time.monotonic() - 999
+		await self.renderer.prepare(self.image)
+		self.assertNotIn(self.image.url, self.renderer.failed)
+		self.assertIn(self.image.url, self.renderer.images)
+
+	async def test_short_image_data_is_rejected_and_marked_failed(self):
+		# Изображение короче PNG-заголовка (24 байта) не должно ронять подготовку:
+		# миниатюра помечается failed и ретраится по интервалу, как при сетевом сбое.
+		self.load = AsyncMock(return_value=b"\x89PNG\r\n\x1a\nshort")
+		self.renderer = CThumbnailRenderer(self.app, self.load)
+		await self.renderer.prepare(self.image)
+		self.assertIn(self.image.url, self.renderer.failed)
+		self.assertNotIn(self.image.url, self.renderer.images)
+		self.assertNotIn(self.image.url, self.renderer.pending)
