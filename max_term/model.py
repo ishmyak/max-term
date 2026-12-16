@@ -76,7 +76,10 @@ class CMessage:
 	shares: list = field(default_factory=list)
 
 
-REACTIONS = ("❤️", "👍", "👎", "🤣")
+# Реакции, доступные в селекторе под сообщением. Расширены до 7 самыми
+# популярными эмодзи (задача 24); реакция идентифицируется по reaction_key
+# (без вариационного селектора U+FE0F), поэтому новые эмодзи заданы без него.
+REACTIONS = ("❤️", "👍", "👎", "🤣", "😂", "🔥", "😭")
 
 
 class CBackendBase:
@@ -86,6 +89,14 @@ class CBackendBase:
 	опциональные возможности объявлены здесь заглушками с понятными
 	сообщениями, чтобы вызывающий код не зависел от hasattr-проверок.
 	"""
+	def __init__(self):
+		# Колбэки входящих событий «жизни» чата: UI подписывается в run(),
+		# режимы (личный аккаунт, бот, демо) инициализируют их None, чтобы
+		# подписка через hasattr всегда работала, а вызовы были безопасны.
+		self.typingCallback = None       # "печатает…": callable((chatId, userId)) -> None
+		self.readCallback = None         # входящее чтение: callable((chatId, userId)) -> None
+		self.editCallback = None         # входящее редактирование: callable((chatId, message)) -> None
+		self.deleteCallback = None       # входящее удаление: callable((chatId, messageIds)) -> None
 
 	async def connect(self, callback):
 		raise NotImplementedError("Подключение недоступно в этом режиме.")
@@ -119,6 +130,18 @@ class CBackendBase:
 
 	def is_bot(self, userId):
 		return False
+
+	async def delete_message(self, chatId, messageId, bForSelf):
+		raise NotImplementedError("Удаление сообщений недоступно в этом режиме.")
+
+	async def forward_message(self, chatId, messageId, targetChatId):
+		raise NotImplementedError("Пересылка сообщений недоступна в этом режиме.")
+
+	async def mark_read(self, chatId, messageId):
+		raise NotImplementedError("Отметка прочитанным недоступна в этом режиме.")
+
+	async def edit_message(self, chatId, messageId, sText):
+		raise NotImplementedError("Редактирование сообщений недоступно в этом режиме.")
 
 	async def refresh_presence(self, userIds):
 		"""Обновить кэш присутствия контактов (личный аккаунт)."""
@@ -167,6 +190,7 @@ def format_message(message):
 
 class CDemoBackend(CBackendBase):
 	def __init__(self):
+		super().__init__()
 		self.chats = [CChat(1, "Избранное (демо)"), CChat(2, "Команда MAX Term (демо)")]
 		self.messages = [CMessage("1", 1, "MAX Term", "Добро пожаловать! Слева — ваши чаты. Tab переключает панели, Enter отправляет сообщение."), CMessage("2", 2, "Алексей", "Это автономный деморежим. Сообщения в MAX не отправляются.")]
 
@@ -200,6 +224,45 @@ class CDemoBackend(CBackendBase):
 		if message.ownReaction:
 			message.reactions[sReaction] = message.reactions.get(sReaction, 0) + 1
 		await self.callback(message)
+
+	async def delete_message(self, chatId, messageId, bForSelf):
+		message = next((item for item in self.messages if item.chatId == chatId and item.id == messageId), None)
+		if message is None:
+			raise ValueError("Сообщение не найдено.")
+		if not bForSelf and message.sender != "Вы":
+			raise ValueError("Можно удалить для всех только своё сообщение")
+		# Удаляем из списка. Callback не вызываем: иначе receive добавил бы удалённое
+		# сообщение обратно; перерисовку истории выполняет UI-уровень (см. tui).
+		self.messages = [item for item in self.messages if item is not message]
+
+	async def forward_message(self, chatId, messageId, targetChatId):
+		source = next((item for item in self.messages if item.chatId == chatId and item.id == str(messageId)), None)
+		if source is None:
+			raise ValueError("Сообщение не найдено.")
+		# Копируем текст и вложения исходного сообщения в целевой чат; sender —
+		# «Вы», как у собственного отправленного сообщения. Callback нужен, чтобы
+		# пересланное сообщение сразу появилось в истории целевого чата.
+		newMessage = CMessage(str(len(self.messages) + 1), targetChatId, "Вы", source.text,
+			int(datetime.now().timestamp() * 1000), list(source.images), list(source.files),
+			reply=source.reply, pins=list(source.pins), shares=list(source.shares))
+		self.messages.append(newMessage)
+		await self.callback(newMessage)
+		return newMessage
+
+	async def mark_read(self, chatId, messageId):
+		# В демо серверной отметки нет: лишь проверяем, что сообщение существует.
+		# Callback не вызываем — перерисовку выполняет UI-уровень; возвращаем None.
+		message = next((item for item in self.messages if item.chatId == chatId and item.id == str(messageId)), None)
+		if message is None:
+			raise ValueError("Сообщение не найдено.")
+
+	async def edit_message(self, chatId, messageId, sText):
+		# Локальное редактирование текста сообщения. Callback не вызываем:
+		# перерисовку выполняет UI-уровень; возвращаем None.
+		message = next((item for item in self.messages if item.chatId == chatId and item.id == str(messageId)), None)
+		if message is None:
+			raise ValueError("Сообщение не найдено.")
+		message.text = sText
 
 	async def close(self):
 		pass

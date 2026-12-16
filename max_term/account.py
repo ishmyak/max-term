@@ -32,7 +32,11 @@ class CAccountBackend(CBackendBase):
 		pStateDir = Path(sStateDir).expanduser()
 		pStateDir.mkdir(mode=0o700, parents=True, exist_ok=True)
 		pStateDir.chmod(0o700)
-		os.umask(0o077)
+		# Приватность сессии обеспечивается приватным state-dir (0o700),
+		# а не глобальным os.umask(0o077): точечная защита не влияет на
+		# остальные файлы процесса. Все чувствительные данные (web.db,
+		# phone.db, логи, кэши) создаются внутри приватного каталога,
+		# поэтому недоступны другим пользователям даже при 0o644 на файлах.
 		config = ExtraConfig(proxy=sProxy, telemetry=False, log_level="ERROR", sync=SyncOverrides(chats_sync=-1))
 		options = dict(work_dir=str(pStateDir), extra_config=config)
 		if sPhone:
@@ -53,6 +57,11 @@ class CAccountBackend(CBackendBase):
 		self.bOnlineDesired = None
 		self.presence = OrderedDict()
 		self.presenceCallback = None
+		self.typingCallback = None
+		self.readCallback = None
+		self.editCallback = None
+		self.deleteCallback = None
+		self._presenceVersion = 0
 		self.botIds = set()
 		self.nameLock = asyncio.Lock()
 		self.nameRetryAfter = {}
@@ -252,6 +261,48 @@ class CAccountBackend(CBackendBase):
 					self.presenceCallback(event.user_id)
 				except Exception:
 					logger.warning("Ошибка колбэка присутствия", exc_info=True)
+
+		@self.client.on_typing()
+		async def on_typing(event, client):
+			# Собеседник печатает. События о своей активности (userId == self.myUserId)
+			# пропускаем, чтобы не показывать собственный статус «печатает…».
+			if self.typingCallback is None or event.user_id == self.myUserId:
+				return
+			try:
+				self.typingCallback((event.chat_id, event.user_id))
+			except Exception:
+				logger.warning("Ошибка колбэка «печатает…»", exc_info=True)
+
+		@self.client.on_message_read()
+		async def on_message_read(event, client):
+			if self.readCallback is None:
+				return
+			try:
+				self.readCallback((event.chat_id, event.user_id))
+			except Exception:
+				logger.warning("Ошибка колбэка входящего чтения", exc_info=True)
+
+		@self.client.on_message_edit()
+		async def on_message_edit(message, client):
+			# Редактирование приходит как полный обновлённый Message; не используем
+			# deliver (он добавил бы как новое), а обновляем кэш и уведомляем UI.
+			converted = self.convert(message, message.chat_id)
+			cached = self.cache_message(converted)
+			if self.editCallback is None:
+				return
+			try:
+				self.editCallback((cached.chatId, cached))
+			except Exception:
+				logger.warning("Ошибка колбэка входящего редактирования", exc_info=True)
+
+		@self.client.on_message_delete()
+		async def on_message_delete(event, client):
+			if self.deleteCallback is None:
+				return
+			try:
+				self.deleteCallback((event.chat_id, list(event.message_ids)))
+			except Exception:
+				logger.warning("Ошибка колбэка входящего удаления", exc_info=True)
 
 		@self.client.on_message()
 		async def on_message(message, client):
@@ -467,7 +518,46 @@ class CAccountBackend(CBackendBase):
 				await self.refresh_reactions(message)
 			else:
 				self.update_reactions(message, info)
-			await self.callback(message)
+		# Колбэк (рендер UI) вызываем вне per-message lock: отрисовка не должна
+		# блокировать другие операции с реакциями на время работы callback.
+		await self.callback(message)
+
+	async def delete_message(self, chatId, messageId, bForSelf):
+		# Удаление сообщения: for_me отправляет серверу признак «для себя».
+		# Авторство сообщения надёжно проверяется на UI-уровне по sender=="Вы";
+		# здесь полагаемся на сервер, который и так отклонит удаление чужого.
+		service = self.client._app.api.messages
+		await self.call_connected(lambda: service.delete_message(
+			chat_id=chatId, message_ids=[int(messageId)], for_me=bForSelf))
+		return None
+
+	async def forward_message(self, chatId, messageId, targetChatId):
+		# Пересылка сообщения в целевой чат. Сервер возвращает новое сообщение
+		# в целевом чате; доставляем его через тот же механизм, что send, чтобы
+		# UI добавил пересланное сообщение в историю целевого чата.
+		service = self.client._app.api.messages
+		message = await self.call_connected(lambda: service.forward_message(
+			chat_id=int(targetChatId), message_id=int(messageId), source_chat_id=int(chatId)))
+		converted = self.convert(message, int(targetChatId))
+		converted.sender = "Вы"
+		await self.deliver(converted)
+		return converted
+
+	async def mark_read(self, chatId, messageId):
+		# Отметка чата прочитанным до указанного сообщения. В pymax 2.4.1 сигнатура
+		# read_message(message_id, chat_id) — message_id идёт ПЕРВЫМ, в отличие от
+		# delete_message; max-term результат не использует, поэтому возвращаем None.
+		service = self.client._app.api.messages
+		await self.call_connected(lambda: service.read_message(message_id=int(messageId), chat_id=int(chatId)))
+		return None
+
+	async def edit_message(self, chatId, messageId, sText):
+		# Редактирование текста своего сообщения. Сервер возвращает обновлённое
+		# сообщение, но max-term обновляет текст локально на UI-уровне, поэтому
+		# здесь достаточно запросить сервер и вернуть None.
+		service = self.client._app.api.messages
+		await self.call_connected(lambda: service.edit_message(chat_id=int(chatId), message_id=int(messageId), text=sText))
+		return None
 
 	async def video_url(self, image):
 		"""Прямой URL видео для просмотра: запрашивается у MAX по клику."""
@@ -558,7 +648,13 @@ class CAccountBackend(CBackendBase):
 		MAX отдаёт присутствие точечно: {"contactIds": [...]} → в ответе
 		{"presence": {userId: {"seen": ..., "status": ...}}}. Код status 1/2/3
 		означает активную сессию, None/0 — контакт не в сети.
+
+		watch_presence и refresh_chats запускают конкурирующие опросы; чтобы
+		медленный ответ не перезаписал более свежие данные «последний запуск
+		выигрывает» (версия-счётчик): устаревшие ответы отбрасываются.
 		"""
+		self._presenceVersion += 1
+		nVersion = self._presenceVersion
 		userIds = sorted({userId for userId in userIds if userId is not None and userId > 0 and userId != self.myUserId})
 		if not userIds:
 			return
@@ -570,6 +666,10 @@ class CAccountBackend(CBackendBase):
 			batch = userIds[nOffset:nOffset + 100]
 			try:
 				response = await asyncio.wait_for(app.invoke(opcode=Opcode.CONTACT_PRESENCE, payload={"contactIds": batch}, timeout=15), 15)
+				# Ответ устарел: с момента запуска этого опроса уже запущен более
+				# новый — его результат имеет приоритет, этот отбрасываем.
+				if nVersion != self._presenceVersion:
+					return
 				presence = (response.payload or {}).get("presence") or {}
 				for sUserId, dData in presence.items():
 					self.presence[int(sUserId)] = dict(dData)

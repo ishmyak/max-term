@@ -3,7 +3,7 @@ import os
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from prompt_toolkit.input import create_pipe_input
 from pymax.protocol import InboundFrame, Opcode
@@ -13,7 +13,7 @@ from pymax.api.messages.service import MessageService
 
 from max_term.account import CAccountBackend
 from max_term.bot import CBotBackend
-from max_term.model import REACTIONS, CChat, CImage, CMessage, CDemoBackend
+from max_term.model import REACTIONS, CChat, CImage, CMessage, CDemoBackend, reaction_key
 from max_term.tui import CTerminal
 from test_tui import CScreenOutput
 
@@ -34,6 +34,18 @@ def catalog_frames():
 
 def wire(text="Текст", reactions=None):
 	return SimpleNamespace(id=7, chat_id=1, sender=42, text=text, time=1000, attaches=[], reaction_info=reactions)
+
+
+class CReactionSetTests(unittest.TestCase):
+	def test_reactions_have_expected_count_and_include_popular_emoji(self):
+		# Задача 24: 4 → 7 реакций; добавлены популярные 😂 🎉 🔥 😭 как joy/fire/loudly crying.
+		self.assertEqual(len(REACTIONS), 7)
+		for sEmoji in ("❤️", "👍", "👎", "🤣", "😂", "🔥", "😭"):
+			self.assertIn(sEmoji, REACTIONS)
+		# Ключи реакций должны быть уникальны после нормализации (без U+FE0F),
+		# иначе клик отправит/сравнит одинаковый reaction_key дважды.
+		keys = [reaction_key(sEmoji) for sEmoji in REACTIONS]
+		self.assertEqual(len(keys), len(set(keys)))
 
 
 class CAccountReactionTests(unittest.IsolatedAsyncioTestCase):
@@ -453,6 +465,76 @@ class CReactionUITests(unittest.IsolatedAsyncioTestCase):
 		with self.assertRaises(NotImplementedError):
 			await CBotBackend("unused").react(1, "7", "👍")
 
+	async def test_demo_delete_message_removes_and_raises_on_missing(self):
+		backend = CDemoBackend()
+		callback = AsyncMock()
+		await backend.connect(callback)
+		self.assertEqual(len(backend.messages), 2)
+		# Чужое сообщение «для всех» запрещено.
+		with self.assertRaisesRegex(ValueError, "своё сообщение"):
+			await backend.delete_message(1, "1", False)
+		# Чужое сообщение «для себя» допустимо.
+		await backend.delete_message(1, "1", True)
+		self.assertEqual([message.id for message in backend.messages], ["2"])
+		self.assertEqual(callback.await_count, 0)  # callback не вызывается: перерисовку делает UI
+		# Своё «для всех» удаляется, а отсутствующее — ошибка.
+		backend.messages.append(CMessage("9", 2, "Вы", "Своё"))
+		await backend.delete_message(2, "9", False)
+		self.assertEqual([message.id for message in backend.messages], ["2"])
+		with self.assertRaisesRegex(ValueError, "не найдено"):
+			await backend.delete_message(1, "no-such", True)
+
+	async def test_demo_forward_message_copies_to_target_chat_and_keeps_original(self):
+		backend = CDemoBackend()
+		callback = AsyncMock()
+		await backend.connect(callback)
+		# Пересылаем первое сообщение чата 1 в чат 2: копия появляется в целевом чате.
+		message = await backend.forward_message(1, "1", 2)
+		self.assertEqual(message.chatId, 2)
+		self.assertEqual(message.sender, "Вы")
+		self.assertEqual(message.text, backend.messages[0].text)
+		self.assertEqual(len(backend.messages), 3)
+		self.assertEqual([item.id for item in backend.messages if item.chatId == 2], ["2", "3"])
+		# Оригинал в чате 1 не тронут.
+		self.assertEqual(backend.messages[0].chatId, 1)
+		callback.assert_awaited_once_with(message)
+		# Отсутствующее исходное сообщение — ошибка.
+		with self.assertRaisesRegex(ValueError, "не найдено"):
+			await backend.forward_message(2, "no-such", 1)
+
+	async def test_demo_forward_message_into_same_chat_is_allowed(self):
+		backend = CDemoBackend()
+		callback = AsyncMock()
+		await backend.connect(callback)
+		message = await backend.forward_message(1, "1", 1)
+		self.assertEqual(message.chatId, 1)
+		self.assertEqual(len([item for item in backend.messages if item.chatId == 1]), 2)
+		callback.assert_awaited_once_with(message)
+
+	async def test_demo_mark_read_marks_and_raises_on_missing(self):
+		backend = CDemoBackend()
+		callback = AsyncMock()
+		await backend.connect(callback)
+		# Отметка существующего сообщения проходит, callback не вызывается.
+		self.assertIsNone(await backend.mark_read(1, "1"))
+		self.assertEqual(callback.await_count, 0)
+		# Отсутствующее сообщение — ошибка.
+		with self.assertRaisesRegex(ValueError, "не найдено"):
+			await backend.mark_read(2, "no-such")
+
+	async def test_demo_edit_message_updates_text_and_raises_on_missing(self):
+		backend = CDemoBackend()
+		callback = AsyncMock()
+		await backend.connect(callback)
+		# Редактирование существующего сообщения меняет его текст, callback не вызывается.
+		self.assertIsNone(await backend.edit_message(1, "1", "Новый текст"))
+		message = next(item for item in backend.messages if item.chatId == 1 and item.id == "1")
+		self.assertEqual(message.text, "Новый текст")
+		self.assertEqual(callback.await_count, 0)
+		# Отсутствующее сообщение — ошибка.
+		with self.assertRaisesRegex(ValueError, "не найдено"):
+			await backend.edit_message(2, "no-such", "Текст")
+
 	async def test_inline_selector_mouse_coordinates_wrap_resize_counters_and_images(self):
 		with create_pipe_input() as input:
 			backend = CDemoBackend()
@@ -488,21 +570,21 @@ class CReactionUITests(unittest.IsolatedAsyncioTestCase):
 				await wait_until(lambda: 1 in terminal.ready and terminal.history.window.render_info is not None)
 				terminal.composer.text = "Черновик"
 				self.assertIsNone(terminal.reactionSelector)
-				self.assertNotIn("[↩ ❤ 👍 👎 🤣]", terminal.history.text)
+				self.assertNotIn("[↩ ❤ 👍 👎 🤣 😂 🔥 😭]", terminal.history.text)
 				self.assertTrue(terminal.history.text.startswith("--:-- Пётр: Без реакций\n\n--:-- 界Иван: Текст с картинкой"))
 				self.assertEqual(terminal.history.document.lines[-1], "❤ 2 👍 3")
 				self.assertEqual(len(terminal.reactionRanges), 2)
 				# Sender clicks toggle, and opening another message replaces the panel.
 				await click_sender("8")
 				self.assertEqual(terminal.reactionSelector, (1, "8"))
-				self.assertIn("Пётр: [↩ ❤ 👍 👎 🤣] Без реакций", terminal.history.text)
+				self.assertIn("Пётр: [↩ ❤ 👍 👎 🤣 😂 🔥 😭] Без реакций", terminal.history.text)
 				# The colon itself belongs to the sender hit area.
 				await click_index(terminal.senderRanges[0][1] - 1)
 				self.assertIsNone(terminal.reactionSelector)
 				await click_sender("8")
 				await click_sender("7", secondCell=True)
 				self.assertEqual(terminal.reactionSelector, (1, "7"))
-				self.assertEqual(terminal.history.text.count("[↩ ❤ 👍 👎 🤣]"), 1)
+				self.assertEqual(terminal.history.text.count("[↩ ❤ 👍 👎 🤣 😂 🔥 😭]"), 1)
 				self.assertIn("Пётр: Без реакций", terminal.history.text)
 				# Selection hides the panel before the backend operation completes.
 				entered, release = asyncio.Event(), asyncio.Event()
@@ -515,7 +597,7 @@ class CReactionUITests(unittest.IsolatedAsyncioTestCase):
 					await click_index(terminal.reactionRanges[1][0], secondCell=True)
 					await asyncio.wait_for(entered.wait(), 1)
 					self.assertIsNone(terminal.reactionSelector)
-					self.assertNotIn("[↩ ❤ 👍 👎 🤣]", terminal.history.text)
+					self.assertNotIn("[↩ ❤ 👍 👎 🤣 😂 🔥 😭]", terminal.history.text)
 					self.assertFalse(release.is_set())
 				finally:
 					release.set()
@@ -529,7 +611,7 @@ class CReactionUITests(unittest.IsolatedAsyncioTestCase):
 					terminal.app._on_resize()
 					await wait_until(lambda: terminal.app.render_counter > nRender and terminal.history.window.render_info.window_width == terminal.nThumbnailWidth)
 					self.assertEqual(terminal.reactionSelector, (1, "7"))
-					self.assertIn("界Иван: [↩ ❤ 👍 👎 🤣] Текст с картинкой\nВторая строка", terminal.history.text)
+					self.assertIn("界Иван: [↩ ❤ 👍 👎 🤣 😂 🔥 😭] Текст с картинкой\nВторая строка", terminal.history.text)
 					controls = [item for item in terminal.reactionRanges if item[4] in REACTIONS]
 					self.assertTrue(all(item[2:4] == (1, "7") for item in controls))
 					# Inter-emoji space must not trigger an action or close the panel.
@@ -542,7 +624,7 @@ class CReactionUITests(unittest.IsolatedAsyncioTestCase):
 					await wait_until(lambda: backend.react.await_count == nBefore + 1 and terminal.sStatus == "Реакции обновлены")
 					self.assertEqual(backend.react.await_args.args, (1, "7", reaction))
 					self.assertIsNone(terminal.reactionSelector)
-					self.assertNotIn("[↩ ❤ 👍 👎 🤣]", terminal.history.text)
+					self.assertNotIn("[↩ ❤ 👍 👎 🤣 😂 🔥 😭]", terminal.history.text)
 					self.assertEqual(terminal.composer.text, "Черновик")
 					for start, stop, chatId, messageId, key in terminal.reactionRanges:
 						row, column = terminal.history.document.translate_index_to_position(start)
@@ -574,8 +656,44 @@ class CReactionUITests(unittest.IsolatedAsyncioTestCase):
 				self.assertEqual(terminal.history.text, "--:-- Другой: Другой чат")
 				await terminal.open_chat(1)
 				self.assertIsNone(terminal.reactionSelector)
-				self.assertNotIn("[↩ ❤ 👍 👎 🤣]", terminal.history.text)
+				self.assertNotIn("[↩ ❤ 👍 👎 🤣 😂 🔥 😭]", terminal.history.text)
 				self.assertEqual(terminal.composer.text, "Черновик")
 			finally:
 				input.send_text("\x11")
 				await asyncio.wait_for(task, 2)
+
+
+class CBotUploadBudgetTests(unittest.IsolatedAsyncioTestCase):
+	async def test_upload_tokens_budget_evicts_oldest(self):
+		import tempfile
+		from pathlib import Path
+		from types import SimpleNamespace
+		from unittest.mock import Mock
+		bot = CBotBackend("token")
+		bot.request = AsyncMock(return_value={"url": "https://upload.example/put"})
+		response = SimpleNamespace(status=200, json=AsyncMock(return_value={"token": "tok"}))
+		response_context = Mock()
+		response_context.__aenter__ = AsyncMock(return_value=response)
+		response_context.__aexit__ = AsyncMock(return_value=False)
+		bot.session = Mock()
+		bot.session.post.return_value = response_context
+
+		def image(name):
+			with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as temp:
+				pPath = Path(temp.name)
+			return SimpleNamespace(path=pPath, name=name, suffix=".png")
+
+		first = image("x.png")
+		try:
+			with patch("max_term.bot.UPLOAD_TOKENS_MAX", 2):
+				await bot.upload_image(first)
+				await bot.upload_image(image("y.png"))
+				await bot.upload_image(image("z.png"))
+			# Сверх лимита вытеснен самый старый путь.
+			self.assertEqual(len(bot.uploadTokens), 2)
+			self.assertNotIn(str(first.path), bot.uploadTokens)
+		finally:
+			import os
+			for sName in bot.uploadTokens:
+				Path(sName).unlink(missing_ok=True)
+			first.path.unlink(missing_ok=True)

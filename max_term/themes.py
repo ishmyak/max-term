@@ -110,7 +110,7 @@ def theme_style(name, mode="dark"):
 	online = mix(background, success, 0.8)
 	selection = focused
 	reaction = mix(focused, background)
-	thumb = mix(border, darker, 0.55)
+	thumb = mix(muted, border, 0.45)
 
 	def on(sSurface, sColor):
 		return readable_color(sColor, sSurface, text)
@@ -122,16 +122,20 @@ def theme_style(name, mode="dark"):
 		"history": f"bg:{history} {readable_color(text, history, text)}",
 		"composer": f"bg:{composer} {readable_color(text, composer, text)}",
 		"panel.title": f"bg:{header} {readable_color(accent, header, text, 3.0)} bold",
-		"status": f"bg:{status} {readable_color(muted, status, text)}",
-		"footer": f"bg:{footer} {readable_color(muted, footer, text)}",
+		"status": f"bg:{status} {readable_color(text, status, text)}",
+		"footer": f"bg:{footer} {readable_color(text, footer, text)}",
 		"footer.key": f"bg:{key} {readable_color(text, key, text)}",
 		"clear.button": f"bg:{key} {readable_color(text, key, text)} bold",
 		"footer.online": f"bg:{online} {readable_color(success, online, text)} bold",
+		"new.messages": f"bg:{accent} {readable_color(text, accent, text)} bold",
+		"status.loading": readable_color(info, status, text),
 		"chat.current": f"{readable_color(accent, sidebar, text)} bold",
 		"chat.highlight": f"bg:{selection} {readable_color(text, selection, text)} bold",
+		"chat.preview": readable_color(muted, sidebar, text),
 		"chat.online": readable_color(success, sidebar, text),
-		"chat.offline": readable_color(muted, sidebar, text),
+		"chat.offline": readable_color(text, sidebar, text),
 		"picker": f"bg:{picker} {readable_color(text, picker, text)}",
+		"picker.border": f"bg:{picker} {readable_color(border, picker, text)}",
 		"reaction.own": f"bg:{reaction} {readable_color(text, reaction, text)}",
 		"reply": readable_color(info, history, text),
 		"pin": readable_color(accent, history, text),

@@ -3,6 +3,8 @@ from pathlib import Path
 import tempfile
 from unittest.mock import AsyncMock, MagicMock
 
+import aiohttp
+
 from max_term.bot import CBotBackend
 
 
@@ -70,6 +72,48 @@ class CBotTests(unittest.IsolatedAsyncioTestCase):
 		await backend.send(-100, "Привет")
 		backend.request.assert_awaited_once_with("POST", "/messages", params={"chat_id": -100}, body={"text": "Привет"})
 
+	async def test_delete_message_reports_unsupported_for_bot(self):
+		backend = CBotBackend("test")
+		with self.assertRaisesRegex(NotImplementedError, "для бота"):
+			await backend.delete_message(-100, "7", False)
+		with self.assertRaisesRegex(NotImplementedError, "для бота"):
+			await backend.delete_message(-100, "7", True)
+
+	async def test_delete_message_unsupported_in_base_contract(self):
+		from max_term.model import CBackendBase
+		with self.assertRaisesRegex(NotImplementedError, "недоступно в этом режиме"):
+			await CBackendBase().delete_message(1, "2", False)
+
+	async def test_forward_message_reports_unsupported_for_bot(self):
+		backend = CBotBackend("test")
+		with self.assertRaisesRegex(NotImplementedError, "для бота"):
+			await backend.forward_message(-100, "7", 5)
+
+	async def test_forward_message_unsupported_in_base_contract(self):
+		from max_term.model import CBackendBase
+		with self.assertRaisesRegex(NotImplementedError, "недоступна в этом режиме"):
+			await CBackendBase().forward_message(1, "2", 3)
+
+	async def test_mark_read_reports_unsupported_for_bot(self):
+		backend = CBotBackend("test")
+		with self.assertRaisesRegex(NotImplementedError, "для бота"):
+			await backend.mark_read(-100, "7")
+
+	async def test_mark_read_unsupported_in_base_contract(self):
+		from max_term.model import CBackendBase
+		with self.assertRaisesRegex(NotImplementedError, "недоступна в этом режиме"):
+			await CBackendBase().mark_read(1, "2")
+
+	async def test_edit_message_reports_unsupported_for_bot(self):
+		backend = CBotBackend("test")
+		with self.assertRaisesRegex(NotImplementedError, "для бота"):
+			await backend.edit_message(-100, "7", "Новый")
+
+	async def test_edit_message_unsupported_in_base_contract(self):
+		from max_term.model import CBackendBase
+		with self.assertRaisesRegex(NotImplementedError, "недоступно в этом режиме"):
+			await CBackendBase().edit_message(1, "2", "Новый")
+
 	async def test_image_upload_and_message_use_returned_token(self):
 		from max_term.outgoing import COutgoingImage
 		backend = CBotBackend("test")
@@ -102,6 +146,26 @@ class CBotTests(unittest.IsolatedAsyncioTestCase):
 			await backend.send(-100, "", attachments=[COutgoingImage(Path("unused"), "Фото")])
 		backend.session.post.assert_not_called()
 		self.assertEqual(backend.request.await_count, 1)
+
+	async def test_upload_image_uses_correct_mime_for_jpg(self):
+		# MIME по расширению: для .jpg отдаём image/jpeg, а не наивное "image/jpg".
+		from max_term.outgoing import COutgoingImage
+		backend = CBotBackend("test")
+		backend.request = AsyncMock(return_value={"url": "https://upload.example/image", "token": "t"})
+		response = AsyncMock()
+		response.status = 200
+		response.json.return_value = {"token": "t"}
+		context = AsyncMock()
+		context.__aenter__.return_value = response
+		backend.session = MagicMock()
+		backend.session.post.return_value = context
+		with tempfile.TemporaryDirectory() as sDirectory:
+			pImage = Path(sDirectory) / "photo.jpg"
+			pImage.write_bytes(b"jpeg")
+			await backend.upload_image(COutgoingImage(pImage, "Фото"))
+		sForm = backend.session.post.call_args.kwargs["data"]
+		self.assertIsInstance(sForm, aiohttp.FormData)
+		self.assertEqual(sForm._fields[0][1]["Content-Type"], "image/jpeg")
 
 	async def test_no_send_when_over_limit(self):
 		backend = CBotBackend("test")

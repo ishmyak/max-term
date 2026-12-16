@@ -1,3 +1,4 @@
+import asyncio
 import os
 from collections import OrderedDict
 from pathlib import Path
@@ -120,6 +121,52 @@ class CAccountTests(unittest.IsolatedAsyncioTestCase):
 		file = CFileAttachment("отчёт.pdf", size=2048, fileId=99, chatId=-100, messageId="7")
 		self.assertEqual(await self.backend.file_url(file), "https://cdn.example/report.pdf")
 		self.backend.client.get_file_by_id.assert_awaited_once_with(chat_id=-100, message_id=7, file_id=99)
+
+	async def test_delete_message_calls_service_with_for_me(self):
+		service = AsyncMock()
+		self.backend.client = MagicMock()
+		self.backend.client.is_connected = True
+		self.backend.client._app.api.messages.delete_message = service
+		self.assertIsNone(await self.backend.delete_message(-100, "7", False))
+		service.assert_awaited_once_with(chat_id=-100, message_ids=[7], for_me=False)
+		# bForSelf=True транслируется в for_me=True; messageId приводится к int.
+		self.assertIsNone(await self.backend.delete_message(5, 77, True))
+		service.assert_awaited_with(chat_id=5, message_ids=[77], for_me=True)
+
+	async def test_forward_message_calls_service_with_chats_and_callback(self):
+		service = AsyncMock()
+		self.backend.client = MagicMock()
+		self.backend.client.is_connected = True
+		self.backend.client._app.api.messages.forward_message = service
+		self.backend.myUserId = 99
+		self.backend.callback = AsyncMock()
+		wire = SimpleNamespace(id=8, chat_id=5, sender=99, text="Переслано", time=1000, attaches=[])
+		service.return_value = wire
+		result = await self.backend.forward_message(-100, "7", 5)
+		service.assert_awaited_once_with(chat_id=5, message_id=7, source_chat_id=-100)
+		self.backend.callback.assert_awaited_once()
+		converted = self.backend.callback.await_args.args[0]
+		self.assertIs(result, converted)
+		self.assertEqual(converted.chatId, 5)
+		self.assertEqual(converted.sender, "Вы")
+		self.assertEqual(converted.text, "Переслано")
+
+	async def test_mark_read_calls_service_with_message_id_first(self):
+		service = AsyncMock()
+		self.backend.client = MagicMock()
+		self.backend.client.is_connected = True
+		self.backend.client._app.api.messages.read_message = service
+		# В pymax 2.4.1 read_message(message_id, chat_id) — message_id идёт первым.
+		self.assertIsNone(await self.backend.mark_read(-100, "7"))
+		service.assert_awaited_once_with(message_id=7, chat_id=-100)
+
+	async def test_edit_message_calls_service_with_text(self):
+		service = AsyncMock()
+		self.backend.client = MagicMock()
+		self.backend.client.is_connected = True
+		self.backend.client._app.api.messages.edit_message = service
+		self.assertIsNone(await self.backend.edit_message(-100, "7", "Новый"))
+		service.assert_awaited_once_with(chat_id=-100, message_id=7, text="Новый")
 
 	async def test_file_url_rejects_non_file_and_missing_server_url(self):
 		self.backend.client = MagicMock()
@@ -309,6 +356,31 @@ class CAccountTests(unittest.IsolatedAsyncioTestCase):
 		self.backend.myUserId = 1
 		await self.backend.refresh_presence([42])
 		self.assertEqual(self.backend.presence, {})
+
+	async def test_stale_competitor_refresh_presence_is_discarded(self):
+		# Конкурентные опросы (watch_presence + refresh_chats→load_presence): если
+		# более старый ответ завершается позже более нового, он не должен перезаписывать
+		# свежие данные — «последний запуск выигрывает» (версия-счётчик).
+		self.backend.client = MagicMock()
+		self.backend.myUserId = 1
+		releaseA = asyncio.Event()
+		invokeCalls = 0
+		async def invoke_later(opcode=None, payload=None, **kwargs):
+			nonlocal invokeCalls
+			invokeCalls += 1
+			if payload and payload.get("contactIds") == [42]:
+				await releaseA.wait()  # старый опрос «застревает» в сети
+				return SimpleNamespace(payload={"presence": {"42": {"seen": 1, "status": 2}}})
+			return SimpleNamespace(payload={"presence": {"7": {"seen": 1, "status": 0}}})
+		self.backend.client._app = SimpleNamespace(started=True, invoke=AsyncMock(side_effect=invoke_later))
+		# Запускаем старый опрос (устареет) и новый — в конкуренции.
+		taskOld = asyncio.create_task(self.backend.refresh_presence([42]))
+		await asyncio.sleep(0)
+		await self.backend.refresh_presence([7])   # новый — побеждает
+		releaseA.set()                              # старый ответ теперь приходит
+		await taskOld
+		self.assertEqual(self.backend.presence.get(7), {"seen": 1, "status": 0})
+		self.assertNotIn(42, self.backend.presence, "устаревший ответ не должен применяться")
 
 	async def test_presence_event_updates_cache_and_calls_callback(self):
 		self.backend.client = MagicMock()

@@ -8,9 +8,28 @@ import aiohttp
 from .model import CChat, CFileAttachment, CImage, CMessage, CBackendBase, safe_text
 
 
+# Лимит на число запомненных токенов загрузки изображений (path → token) и
+# принятых URL вложений. Каждый загруженный уникальный путь добавляет запись;
+# без лимита в долго живущей бот-сессии словарь растёт без границы.
+UPLOAD_TOKENS_MAX = 256
+
+# Корректный MIME по расширению файла. Невозможно наивно брать
+# "image/" + суффикс: для .jpg получилось бы "image/jpg" вместо "image/jpeg".
+# Бот API принимает только правильные MIME, поэтому используем явный маппинг.
+EXT_MIME = {
+	"jpg": "image/jpeg",
+	"jpeg": "image/jpeg",
+	"png": "image/png",
+	"gif": "image/gif",
+	"webp": "image/webp",
+	"bmp": "image/bmp",
+}
+
+
 class CBotBackend(CBackendBase):
 	"""Официальный Bot API. GET /chats отсутствует в актуальном API."""
 	def __init__(self, sToken, chatIds=(), sCaFile=None):
+		super().__init__()
 		self.sToken = sToken
 		self.chats = {chatId: CChat(chatId, f"Чат {chatId}") for chatId in chatIds}
 		self.context = ssl.create_default_context(cafile=sCaFile)
@@ -19,6 +38,8 @@ class CBotBackend(CBackendBase):
 		self.marker = None
 		self.seen = deque(maxlen=2000)
 		self.uploadTokens = {}
+		# Порядок вставки токенов (путь) для вытеснения старого сверх лимита.
+		self._uploadOrder = deque()
 
 	async def request(self, sMethod, sPath, params=None, body=None):
 		async with self.session.request(sMethod, "https://platform-api2.max.ru" + sPath, params=params, json=body, allow_redirects=False) as response:
@@ -126,7 +147,9 @@ class CBotBackend(CBackendBase):
 			raise RuntimeError("MAX вернул некорректный адрес загрузки изображения.")
 		with image.path.open("rb") as stream:
 			form = aiohttp.FormData()
-			form.add_field("data", stream, filename=image.path.name, content_type="image/" + image.path.suffix[1:])
+			sExt = image.path.suffix[1:].lower()
+			sMime = EXT_MIME.get(sExt, "image/octet-stream")
+			form.add_field("data", stream, filename=image.path.name, content_type=sMime)
 			async with self.session.post(sUrl, data=form, allow_redirects=False) as response:
 				if response.status != 200:
 					raise RuntimeError(f"Не удалось загрузить изображение: HTTP {response.status}.")
@@ -136,6 +159,12 @@ class CBotBackend(CBackendBase):
 		if not sToken:
 			raise RuntimeError("MAX не вернул токен загруженного изображения.")
 		self.uploadTokens[image.path] = sToken
+		# LRU-budget: сверх лимита вытесняем самый старый путь.
+		self._uploadOrder.append(image.path)
+		while len(self.uploadTokens) > UPLOAD_TOKENS_MAX and self._uploadOrder:
+			sOldest = self._uploadOrder.popleft()
+			if sOldest in self.uploadTokens:
+				del self.uploadTokens[sOldest]
 		return sToken
 
 	async def send(self, chatId, sText, attachments=(), replyTo=None):
@@ -151,6 +180,18 @@ class CBotBackend(CBackendBase):
 
 	async def react(self, chatId, messageId, sReaction):
 		raise NotImplementedError("Реакции доступны в режиме личного аккаунта и деморежиме.")
+
+	async def delete_message(self, chatId, messageId, bForSelf):
+		raise NotImplementedError("Удаление сообщений недоступно для бота.")
+
+	async def forward_message(self, chatId, messageId, targetChatId):
+		raise NotImplementedError("Пересылка сообщений недоступна для бота.")
+
+	async def mark_read(self, chatId, messageId):
+		raise NotImplementedError("Отметка прочитанным недоступна для бота.")
+
+	async def edit_message(self, chatId, messageId, sText):
+		raise NotImplementedError("Редактирование сообщений недоступно для бота.")
 
 	async def close(self):
 		if self.pollTask:

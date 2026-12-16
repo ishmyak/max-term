@@ -83,7 +83,12 @@ class CThumbnailRenderer:
 			# миниатюры оставляем след в логе, чтобы такие случаи были diagnosable.
 			# Запоминаем время попытки — render повторит загрузку не сразу, а по
 			# истечении THUMBNAIL_RETRY_SECONDS (см. условие в render).
+			# Словарь failed ограничен сверху (LRU по времени вставки): в чате, где
+			# картинки стабильно падают, он не должен расти бесконечно.
 			self.failed[image.url] = time.monotonic()
+			if len(self.failed) > THUMBNAIL_MAX_IMAGES:
+				for sOldest in sorted(self.failed, key=self.failed.get)[:len(self.failed) - THUMBNAIL_MAX_IMAGES]:
+					del self.failed[sOldest]
 			logging.getLogger(__name__).exception("Не удалось подготовить миниатюру %s", image.url)
 		finally:
 			self.pending.discard(image.url)

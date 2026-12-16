@@ -26,11 +26,12 @@ class CThemePersistenceTests(unittest.TestCase):
 		terminal.save_theme_config()
 		conf = self.directory.name + "/" + THEME_CONFIG_NAME
 		with open(conf, encoding="utf-8") as file:
-			self.assertEqual(file.read(), "theme=tron\nmode=light\n")
+			self.assertEqual(file.read(), "theme=tron\nmode=light\nreduce_motion=0\n")
 
 		restarted = make_terminal(self.directory.name)
 		self.assertEqual(restarted.sTheme, "tron")
 		self.assertEqual(restarted.sThemeMode, "light")
+		self.assertFalse(restarted.bReduceMotion)
 
 	def test_apply_theme_writes_config(self):
 		terminal = make_terminal(self.directory.name)
@@ -65,6 +66,19 @@ class CThemePersistenceTests(unittest.TestCase):
 		terminal.sTheme = "gruvbox"
 		terminal.save_theme_config()
 		self.assertTrue(terminal.sStateDir is None)
+
+	def test_reduce_motion_persists_in_config(self):
+		terminal = make_terminal(self.directory.name)
+		terminal.bReduceMotion = True
+		terminal.save_theme_config()
+		restarted = make_terminal(self.directory.name)
+		self.assertTrue(restarted.bReduceMotion)
+
+	def test_unknown_reduce_motion_falls_back_to_enabled(self):
+		with open(self.directory.name + "/" + THEME_CONFIG_NAME, "w", encoding="utf-8") as file:
+			file.write("theme=tron\nmode=light\nreduce_motion=maybe\n")
+		terminal = make_terminal(self.directory.name)
+		self.assertFalse(terminal.bReduceMotion)
 
 
 if __name__ == "__main__":

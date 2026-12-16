@@ -4,8 +4,20 @@ import unittest
 from prompt_toolkit.input import create_pipe_input
 
 from max_term.model import CDemoBackend
-from max_term.tui import CTerminal
+from max_term.tui import CTerminal, EMOJI_PICKER
 from test_tui import CScreenOutput
+
+
+class CEmojiPickerSetTests(unittest.TestCase):
+	def test_palette_has_expected_count_and_no_duplicates(self):
+		# Задача 25: палитра 10 → 20 эмодзи; без повторов внутри палитры,
+		# чтобы клик вставлял ожидаемый символ, а не первый из дубля.
+		self.assertEqual(len(EMOJI_PICKER), 20)
+		self.assertEqual(len(set(EMOJI_PICKER)), len(EMOJI_PICKER))
+		# Прежние 10 остались на месте, новые популярные добавлены.
+		for sEmoji in ("🙂", "😀", "😂", "😉", "😍", "😢", "👍", "👎", "❤", "🎉",
+				"😭", "🔥", "🥰", "😊", "🙏", "😅", "✨", "🤣", "💯", "😬"):
+			self.assertIn(sEmoji, EMOJI_PICKER)
 
 
 class CEmojiPickerTests(unittest.IsolatedAsyncioTestCase):

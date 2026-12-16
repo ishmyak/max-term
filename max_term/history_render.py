@@ -163,6 +163,7 @@ def build_history(messages, column_width, bThumbnails, bLoading=False, nThumbnai
 			nOffset += len(sReactions) + 1
 	sText = "\n".join(lines)
 	if not sText:
-		sText = "Загрузка сообщений…" if bLoading else "Сообщений пока нет."
+		sText = ("Загрузка сообщений… нажмите F4, если история задержится"
+			if bLoading else "Сообщений пока нет. Напишите первое сообщение (Enter).")
 	layout.text = sText
 	return layout

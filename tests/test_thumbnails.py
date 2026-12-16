@@ -202,3 +202,18 @@ class CThumbnailTests(unittest.IsolatedAsyncioTestCase):
 		self.assertIn(self.image.url, self.renderer.failed)
 		self.assertNotIn(self.image.url, self.renderer.images)
 		self.assertNotIn(self.image.url, self.renderer.pending)
+
+	async def test_failed_budget_evicts_oldest_beyond_limit(self):
+		# Словарь failed ограничен сверху: в чате, где картинки стабильно падают,
+		# он не должен расти без границы на каждый новый неудачный URL.
+		async def fail(image):
+			await asyncio.sleep(0.01)
+			raise OSError("boom")
+		self.renderer = CThumbnailRenderer(self.app, fail)
+		with patch("max_term.thumbnails.THUMBNAIL_MAX_IMAGES", 3):
+			for n in range(6):
+				await self.renderer.prepare(CImage(f"https://cdn.example/f{n}.png"))
+		# После 6 сбоев остаются не более 3 самых свежих URL.
+		self.assertLessEqual(len(self.renderer.failed), 3)
+		self.assertNotIn("https://cdn.example/f0.png", self.renderer.failed)
+		self.assertIn("https://cdn.example/f5.png", self.renderer.failed)

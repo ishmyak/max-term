@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import hashlib
 from pathlib import Path
 import shutil
 import struct
@@ -65,6 +66,14 @@ class CImageTests(unittest.IsolatedAsyncioTestCase):
 	async def test_http_and_local_urls_are_rejected(self):
 		for sUrl in ("http://cdn.example/image", "file:///etc/passwd"):
 			with self.assertRaises(ValueError):
+				await self.viewer.prepare(CImage(sUrl))
+
+	async def test_private_and_loopback_hosts_are_rejected(self):
+		# SSRF-защита: внутренние адреса из недоверенного URL не опрашиваются.
+		for sUrl in ("https://127.0.0.1/admin", "https://192.168.0.5/backup",
+				"https://10.0.0.1/service", "https://169.254.169.254/meta",
+				"https://[::1]/x", "https://0.0.0.0/x", "https://localhost/x"):
+			with self.subTest(url=sUrl), self.assertRaises(ValueError):
 				await self.viewer.prepare(CImage(sUrl))
 
 	@unittest.skipUnless(shutil.which("convert"), "ImageMagick not installed")
@@ -223,6 +232,57 @@ class CImageTests(unittest.IsolatedAsyncioTestCase):
 		args = spawn.await_args.args
 		self.assertEqual(args, ("mpv", "--force-window=yes", "--really-quiet", "--no-terminal", str(pFile[0].resolve())))
 		self.assertIs(spawn.await_args.kwargs["stderr"], asyncio.subprocess.PIPE)
+
+	async def test_video_cache_reuses_and_evicts_files(self):
+		# Видео ведётся в LRU-кэше: повторный просмотр того же ролика не перекачивает,
+		# а при переполнении бюджета старые файлы удаляются с диска (не копятся).
+		sUrl = "https://cdn.example/video.mp4"
+		vId = hashlib.sha256(sUrl.encode()).hexdigest()
+		pVideo = Path(self.viewer.directory.name) / (vId + ".mp4")
+
+		async def fake_download(sUrl, pDest, *unused, **kwargs):
+			Path(pDest).write_bytes(b"mp4-data")
+
+		self.viewer.download_video = AsyncMock(side_effect=fake_download)
+		self.viewer.play_video = AsyncMock(return_value="играет")
+		# Первый просмотр — скачивание + запись в кэш.
+		await self.viewer.open_video(sUrl, self.image)
+		self.viewer.download_video.assert_awaited_once()
+		self.assertIn(sUrl, self.viewer.videoFiles)
+		self.assertTrue(Path(self.viewer.videoFiles[sUrl]).is_file())
+		# Повторный просмотр того же URL — из кэша, повторного скачивания нет.
+		self.viewer.download_video.reset_mock()
+		await self.viewer.open_video(sUrl, self.image)
+		self.viewer.download_video.assert_not_awaited()
+		# Вытеснение: при исчерпании бюджета самый давний файл удаляется с диска.
+		# Бюджет 12 байт вмещает один файл (8 байт), но не оба (16 байт).
+		with patch("max_term.images.MAX_VIDEO_CACHE_BYTES", 12):
+			self.viewer.videoFiles.move_to_end(sUrl)
+			# Добавляем второй «тяжёлый» ролик — суммарно превышаем бюджет 1 байт.
+			sUrl2 = "https://cdn.example/video2.mp4"
+			vId2 = hashlib.sha256(sUrl2.encode()).hexdigest()
+			pVideo2 = Path(self.viewer.directory.name) / (vId2 + ".mp4")
+			Path(pVideo2).write_bytes(b"more-mp4")
+			self.viewer.videoFiles[sUrl2] = pVideo2
+			self.viewer._cache_prune_videos(self.viewer.videoFiles)
+		self.assertFalse(pVideo.exists())  # давний файл удалён
+		self.assertTrue(pVideo2.exists())
+
+	async def test_url_locks_are_per_key_and_cleaned_up(self):
+		# per-URL lock: разные URL не блокируют друг друга (разные Lock), одинаковый —
+		# общий; после использования запись убирается из словаря.
+		first = self.viewer._url_lock("https://cdn.example/a")
+		second = self.viewer._url_lock("https://cdn.example/a")   # тот же URL — тот же lock
+		self.assertIs(first[0], second[0])
+		other = self.viewer._url_lock("https://cdn.example/b")    # другой URL — другой lock
+		self.assertIsNot(first[0], other[0])
+		# ref-счётчики: освобождаем все клиенты URL "a" — запись удаляется.
+		self.viewer._url_lock_done("https://cdn.example/a")
+		self.viewer._url_lock_done("https://cdn.example/a")
+		self.assertNotIn("https://cdn.example/a", self.viewer.urlLocks)
+		self.assertIn("https://cdn.example/b", self.viewer.urlLocks)
+		self.viewer._url_lock_done("https://cdn.example/b")
+		self.assertNotIn("https://cdn.example/b", self.viewer.urlLocks)
 
 	async def test_file_download_saves_to_downloads_with_unique_name(self):
 		self.viewer.downloads = Path(self.viewer.directory.name)
@@ -458,6 +518,18 @@ class CImageTests(unittest.IsolatedAsyncioTestCase):
 				self.viewer._cache_prune(self.viewer.files)
 			self.assertEqual(list(self.viewer.files), ["https://cdn.example/f1.png", "https://cdn.example/f2.png"])
 
+	async def test_cache_bytes_budget_evicts_large_thumbnails(self):
+		# Бюджет по байтам дополняет лимит по количеству: даже при малом числе
+		# записей суммарный объём не должен превышать MAX_CACHE_BYTES.
+		with patch("max_term.images.MAX_CACHE_BYTES", 16):
+			self.viewer.thumbnails["https://cdn.example/a.png"] = b"x" * 12
+			self.viewer.thumbnails["https://cdn.example/b.png"] = b"y" * 4
+			# 12 + 4 = 16 — в пределах бюджета; добавление ещё одной записи
+			# вытеснит самую давнюю (a), чтобы суммарно не превысить лимит.
+			self.viewer.thumbnails["https://cdn.example/c.png"] = b"z" * 8
+			self.viewer._cache_prune(self.viewer.thumbnails, bBytes=True)
+			self.assertLessEqual(sum(len(v) for v in self.viewer.thumbnails.values()), 16)
+
 	async def test_convert_has_disk_limit_against_decompression_bombs(self):
 		# ImageMagick без -limit disk при переполнении памяти пишет дисковый кэш
 		# в /tmp и может заполнить диск гигабайтами (decompression bomb).
@@ -492,3 +564,24 @@ class CImageTests(unittest.IsolatedAsyncioTestCase):
 		argsThumb = self.viewer.run_process.await_args.args
 		self.assertIn("-limit", argsThumb)
 		self.assertIn("disk", argsThumb)
+
+	async def test_open_image_falls_back_to_xdg_open_when_kitty_missing(self):
+		pImage = Path(self.viewer.directory.name) / "pic.png"
+		pImage.write_bytes(PNG)
+
+		def which(name):
+			return None if name == "kitten" else "/usr/bin/xdg-open"
+
+		with patch("max_term.images.shutil.which", side_effect=which), \
+				patch.object(self.viewer, "prepare", new=AsyncMock(return_value=pImage)), \
+				patch.object(self.viewer, "run_process", new=AsyncMock(return_value=(0, b"", b""))) as run:
+			nNav = await self.viewer.open(self.image)
+		self.assertEqual(nNav, 0)
+		run.assert_awaited_once()
+		self.assertEqual(run.await_args.args[0], "xdg-open")
+		self.assertEqual(run.await_args.args[1], str(pImage))
+
+	async def test_open_image_raises_when_neither_kitty_nor_xdg_open(self):
+		with patch("max_term.images.shutil.which", return_value=None):
+			with self.assertRaisesRegex(RuntimeError, "kitten"):
+				await self.viewer.open(self.image)

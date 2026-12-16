@@ -71,6 +71,26 @@ class CNotificationTests(unittest.IsolatedAsyncioTestCase):
 		self.assertFalse(terminal.bWindowFlashing)
 		self.assertIsNone(terminal.notificationTask)
 
+	async def test_newer_flash_invalidates_older_generation(self):
+		# Гонка при быстрой смене фокуса: устаревшее (отменённое) мигание не должно
+		# в finally писать сброс \x1b[?5r поверх уже запущенного нового мигания.
+		stream = StringIO()
+		output = Vt100_Output(stream, lambda: Size(rows=24, columns=80), enable_cpr=False)
+		terminal = CTerminal(CDemoBackend(), "test", input=DummyInput(), output=output)
+		nStart = len(stream.getvalue())
+		# Стартуем первое мигание и прерываем его на полпути, как делает stop_notification
+		# при новом событии: cancel + инвалидация поколения производится ДО завершения
+		# первого. Первое поколение получает отмену и в finally НЕ пишет \x1b[?5r.
+		first = asyncio.create_task(terminal.flash_window())
+		terminal.notificationTask = first
+		await asyncio.sleep(0)  # внутри первого мигания (после \x1b[?5s\a, до шагов)
+		terminal.stop_notification()      # инвалидирует поколение + cancel + \x1b[?5r
+		# Даём отменённому первому миганию завершиться; свежих \x1b[?5r оно не пишет.
+		await asyncio.gather(first, return_exceptions=True)
+		self.assertTrue(first.cancelled())
+		self.assertEqual(stream.getvalue()[nStart:].count("\x1b[?5r"), 1)  # только от stop_notification
+		self.assertIn("\x1b[?5s\a", stream.getvalue()[nStart:])
+
 	async def test_focus_reports_cancel_flash_and_exit_restores_terminal(self):
 		with create_pipe_input() as input, patch.dict(os.environ, {"TERM": "xterm-256color"}):
 			stream = StringIO()
