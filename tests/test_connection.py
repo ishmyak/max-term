@@ -118,6 +118,111 @@ class CConnectionTests(unittest.IsolatedAsyncioTestCase):
 				attachments = login.chats[0].last_message.attaches
 				self.assertEqual([item.time for item in attachments], [0, 42])
 
+	def _login_payload(self, attaches, sOldText="Текст сообщения"):
+		"""LOGIN-payload с чатом, lastMessage с заданными вложениями."""
+		return {"chats": [{"id": 1, "type": "DIALOG", "status": "ACTIVE", "owner": 2, "creatorId": 2,
+			"lastMessage": {
+				"id": "10", "sender": 2, "msgId": 10, "time": 100, "type": "USER",
+				"text": sOldText, "chatId": 1, "state": "NORMAL", "uploading": False,
+				"attaches": attaches,
+			}}]}
+
+	@staticmethod
+	def _inline_keyboard(button, bWithCallbackId=True):
+		att = {"_type": "INLINE_KEYBOARD", "keyboard": {"buttons": [[button]]}}
+		if bWithCallbackId:
+			att["callbackId"] = "cb-123"
+		return att
+
+	def test_login_drops_incompatible_inline_keyboard_but_keeps_rest(self):
+		# pymax 2.5.0 требует у CALLBACK intent, а у вложения callbackId; реальный сервер
+		# их не присылает. Несовместимая клавиатура должна выпасть, а текст и другие
+		# вложения остаться.
+		for client in (CWebClient(), CPhoneClient(phone="+79000000000")):
+			with self.subTest(client=type(client).__name__):
+				payload = self._login_payload([
+					self._inline_keyboard({"text": "Нажми", "payload": "data", "type": "CALLBACK"}),
+					{"_type": "STICKER", "stickerId": 1, "url": "https://example.com/st",
+						"width": 32, "height": 32, "stickerType": "STATIC", "audio": False},
+				])
+				protocol = client._build_connection().protocol
+				wire = protocol.encode(OutboundFrame(ver=10, cmd=1, opcode=Opcode.LOGIN, seq=1, payload=payload))
+				login = LoginResponse.model_validate(protocol.decode(wire).payload)
+				message = login.chats[0].last_message
+				# Текст и вложение-стикер сохранены; клавиатура отброшена.
+				self.assertEqual(message.text, "Текст сообщения")
+				self.assertEqual(len(message.attaches), 1)
+				self.assertEqual(message.attaches[0].type, "STICKER")
+
+	def test_login_keeps_valid_inline_keyboard(self):
+		# Валидная клавиатура (CALLBACK с intent + callbackId) не отбрасывается.
+		payload = self._login_payload([
+			self._inline_keyboard({"text": "Нажми", "payload": "data", "type": "CALLBACK", "intent": "intent-x"}),
+		])
+		protocol = CWebClient()._build_connection().protocol
+		wire = protocol.encode(OutboundFrame(ver=10, cmd=1, opcode=Opcode.LOGIN, seq=1, payload=payload))
+		login = LoginResponse.model_validate(protocol.decode(wire).payload)
+		attachments = login.chats[0].last_message.attaches
+		self.assertEqual(len(attachments), 1)
+		self.assertEqual(attachments[0].type, "INLINE_KEYBOARD")
+		self.assertEqual(attachments[0].callback_id, "cb-123")
+
+	async def test_history_keeps_message_and_valid_keyboard_with_other_invalid_keyboards(self):
+		callback = {"type": "CALLBACK", "text": "Кнопка", "intent": "DEFAULT", "payload": "data"}
+		valid = dict(self._inline_keyboard(callback), callbackId="")
+		keyboards = [
+			dict(self._inline_keyboard(callback), callbackId=1),
+			self._inline_keyboard({"type": "CALLBACK", "text": "Кнопка", "intent": "DEFAULT"}),
+			self._inline_keyboard({"type": "UNKNOWN", "text": "Кнопка"}),
+			dict(self._inline_keyboard(callback), keyboard={"buttons": 1}),
+			valid,
+		]
+		message = self._login_payload(keyboards)["chats"][0]["lastMessage"]
+		client = CWebClient()
+		await client._ensure_runtime()
+		app = client._app
+		protocol = app.connection.protocol
+		wire = protocol.encode(OutboundFrame(ver=10, cmd=1, opcode=Opcode.CHAT_HISTORY, seq=1,
+			payload={"messages": [message], "metadata": {"attaches": 42}}))
+		with patch.object(app, "invoke", new=AsyncMock(return_value=protocol.decode(wire))):
+			messages = await app.api.messages.fetch_history(chat_id=1)
+		self.assertEqual(len(messages), 1)
+		self.assertEqual(messages[0].text, "Текст сообщения")
+		self.assertEqual([item.callback_id for item in messages[0].attaches], [""])
+
+	def test_login_drops_keyboard_missing_callback_id_only(self):
+		# Даже с валидным intent отсутствие callbackId делает клавиатуру несовместимой
+		# с pymax 2.5.0 — она отбрасывается, сообщение остаётся.
+		payload = self._login_payload([
+			self._inline_keyboard({"text": "Ссылка", "type": "LINK", "url": "https://example.com/"}, bWithCallbackId=False),
+		])
+		protocol = CWebClient()._build_connection().protocol
+		wire = protocol.encode(OutboundFrame(ver=10, cmd=1, opcode=Opcode.LOGIN, seq=1, payload=payload))
+		login = LoginResponse.model_validate(protocol.decode(wire).payload)
+		message = login.chats[0].last_message
+		self.assertEqual(message.text, "Текст сообщения")
+		self.assertEqual(message.attaches, [])
+
+	def test_login_drops_keyboard_inside_forward_link(self):
+		# Клавиатура может встретиться и в source пересылки (link.message.attaches);
+		# рекурсия отбрасывает её там, не ломая само сообщение.
+		payload = self._login_payload([
+			self._inline_keyboard({"text": "X", "payload": "p", "type": "CALLBACK"}),
+		])
+		payload["chats"][0]["lastMessage"]["link"] = {
+			"type": "FORWARD", "messageId": "9", "chatId": 1,
+			"message": {"id": "9", "sender": 2, "time": 90, "type": "USER", "msgId": 9,
+				"chatId": 1, "state": "NORMAL", "uploading": False,
+				"attaches": [self._inline_keyboard({"text": "Y", "payload": "q", "type": "CALLBACK"})]}}
+		protocol = CWebClient()._build_connection().protocol
+		wire = protocol.encode(OutboundFrame(ver=10, cmd=1, opcode=Opcode.LOGIN, seq=1, payload=payload))
+		login = LoginResponse.model_validate(protocol.decode(wire).payload)
+		top = login.chats[0].last_message
+		self.assertEqual(top.attaches, [])
+		self.assertEqual(top.link.type, "FORWARD")
+		self.assertEqual(top.link.message.attaches, [])
+		self.assertEqual(top.text, "Текст сообщения")
+
 	async def test_binary_session_init_over_websocket_reader_receives_handshake(self):
 		client = CWebClient(extra_config=ExtraConfig(telemetry=False, log_level="CRITICAL"))
 		connection = client._build_connection()

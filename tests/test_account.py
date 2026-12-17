@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 from pymax import WebClient
-from pymax.protocol import InboundFrame, Opcode
+from pymax.protocol import OutboundFrame, Opcode
 
 from max_term.account import CAccountBackend
 from max_term.model import CFileAttachment, CImage, CMessage
@@ -113,6 +113,26 @@ class CAccountTests(unittest.IsolatedAsyncioTestCase):
 			("отчёт.pdf", 2048, 99, -100, "7", "file"))
 		standalone = self.backend.convert(SimpleNamespace(id=8, chat_id=-100, sender=42, text="", time=1000, attaches=[file]))
 		self.assertEqual(standalone.text, "")
+
+	async def test_sticker_attachment_displays_as_image_not_marker(self):
+		from pymax.types.domain.attachments.sticker import StickerAttachment
+		sticker = StickerAttachment.model_validate({
+			"_type": "STICKER", "stickerId": 1, "url": "https://cdn.example/sticker.webp",
+			"width": 32, "height": 32, "stickerType": "STATIC", "audio": False, "time": 0,
+		})
+		message = SimpleNamespace(id=9, chat_id=-100, sender=42, text="", time=1000, attaches=[sticker])
+		converted = self.backend.convert(message)
+		self.assertNotIn("[STICKER]", converted.text)
+		self.assertEqual([image.url for image in converted.images], ["https://cdn.example/sticker.webp"])
+		self.assertEqual(converted.images[0].label, "Стикер")
+		self.assertEqual(converted.files, [])
+
+	async def test_sticker_without_url_falls_back_to_marker(self):
+		message = SimpleNamespace(id=10, chat_id=-100, sender=42, text="", time=1000,
+			attaches=[SimpleNamespace(type="STICKER", url=None)])
+		converted = self.backend.convert(message)
+		self.assertIn("[STICKER]", converted.text)
+		self.assertEqual(converted.images, [])
 
 	async def test_file_url_requests_download_link_from_server(self):
 		self.backend.client = MagicMock()
@@ -551,6 +571,69 @@ class CAccountTests(unittest.IsolatedAsyncioTestCase):
 		self.assertEqual(options["attachments"][0].path, str(pImage))
 		self.assertEqual(await options["attachments"][0].read(), b"image")
 
+	async def test_file_send_uses_sdk_file_attachment(self):
+		from max_term.outgoing import COutgoingFile
+		pFile = Path(self.temp.name) / "документ.txt"
+		pFile.write_bytes(b"hello")
+		self.backend.client = MagicMock()
+		self.backend.callback = AsyncMock()
+		self.backend.client.send_message = AsyncMock(return_value=SimpleNamespace(id=9, chat_id=-100, sender=None, text=None, time=0, attaches=[]))
+		await self.backend.send(-100, "Смотрите", attachments=[COutgoingFile(pFile, "документ.txt")])
+		options = self.backend.client.send_message.await_args.kwargs
+		self.assertEqual(options["text"], "Смотрите")
+		self.assertEqual(len(options["attachments"]), 1)
+		self.assertEqual(options["attachments"][0].path, str(pFile))
+		self.assertEqual(await options["attachments"][0].read(), b"hello")
+
+	async def test_mixed_image_and_file_attachments_route_to_photo_and_file(self):
+		from max_term.outgoing import COutgoingFile, COutgoingImage
+		pImage = Path(self.temp.name) / "foto.png"
+		pImage.write_bytes(b"image")
+		pFile = Path(self.temp.name) / "doc.bin"
+		pFile.write_bytes(b"\x00\x01")
+		self.backend.client = MagicMock()
+		self.backend.callback = AsyncMock()
+		self.backend.client.send_message = AsyncMock(return_value=SimpleNamespace(id=9, chat_id=-100, sender=None, text=None, time=0, attaches=[]))
+		await self.backend.send(-100, "", attachments=[COutgoingImage(pImage, "Фото"), COutgoingFile(pFile, "doc.bin")])
+		attachments = self.backend.client.send_message.await_args.kwargs["attachments"]
+		from pymax import File, Photo
+		self.assertIsInstance(attachments[0], Photo)
+		self.assertIsInstance(attachments[1], File)
+
+	async def test_video_attachment_routes_to_pymax_video(self):
+		from max_term.outgoing import COutgoingFile
+		pVideo = Path(self.temp.name) / "клип.mp4"
+		pVideo.write_bytes(b"video")
+		self.backend.client = MagicMock()
+		self.backend.callback = AsyncMock()
+		self.backend.client.send_message = AsyncMock(return_value=SimpleNamespace(id=9, chat_id=-100, sender=None, text=None, time=0, attaches=[]))
+		await self.backend.send(-100, "", attachments=[COutgoingFile(pVideo, "клип.mp4", kind="video")])
+		attachments = self.backend.client.send_message.await_args.kwargs["attachments"]
+		from pymax import Video
+		self.assertEqual(len(attachments), 1)
+		self.assertIsInstance(attachments[0], Video)
+		self.assertEqual(attachments[0].path, str(pVideo))
+		# Обычный файл с тем же источником остаётся документом.
+		await self.backend.send(-100, "", attachments=[COutgoingFile(pVideo, "клип.mp4", kind="file")])
+		attachments = self.backend.client.send_message.await_args.kwargs["attachments"]
+		from pymax import File
+		self.assertIsInstance(attachments[0], File)
+
+	async def test_send_at_is_forwarded_to_send_message(self):
+		from datetime import timedelta
+		self.backend.client = MagicMock()
+		self.backend.callback = AsyncMock()
+		self.backend.client.send_message = AsyncMock(return_value=SimpleNamespace(id=9, chat_id=-100, sender=None, text=None, time=0, attaches=[]))
+		await self.backend.send(-100, "через час", sendAt=timedelta(hours=1))
+		kwargs = self.backend.client.send_message.await_args.kwargs
+		self.assertEqual(kwargs["text"], "через час")
+		sendAt = kwargs["send_at"]
+		self.assertIsInstance(sendAt, timedelta)
+		self.assertGreater(sendAt.total_seconds(), 3500)
+		# Без sendAt ключ не передаётся.
+		await self.backend.send(-100, "сразу")
+		self.assertNotIn("send_at", self.backend.client.send_message.await_args.kwargs)
+
 	async def test_image_upload_adapter_is_installed_once_and_after_runtime_reset(self):
 		from max_term.outgoing import COutgoingImage
 		from max_term.uploads import CPhotoUploadService
@@ -735,11 +818,14 @@ class CAccountTests(unittest.IsolatedAsyncioTestCase):
 		callback = AsyncMock()
 		try:
 			await self.backend.connect(callback)
-			frame = InboundFrame(opcode=Opcode.NOTIF_MESSAGE, cmd=0, seq=1, payload={
+			protocol = client._app.connection.protocol
+			wire = protocol.encode(OutboundFrame(ver=10, opcode=Opcode.NOTIF_MESSAGE, cmd=0, seq=1, payload={
 				"id": 7, "chatId": -100, "sender": 42, "text": "Привет", "time": 1000, "type": "TEXT",
-			})
-			await client._app.on_event(frame)
-			await client._app.on_event(frame)
+				"attaches": [{"_type": "INLINE_KEYBOARD", "callbackId": "cb",
+					"keyboard": {"buttons": [[{"type": "CALLBACK", "text": "Кнопка", "payload": "data"}]]}}],
+			}))
+			await client._app.on_event(protocol.decode(wire))
+			await client._app.on_event(protocol.decode(wire))
 			callback.assert_awaited_once()
 			message = callback.await_args.args[0]
 			self.assertEqual(message.chatId, -100)
@@ -769,3 +855,78 @@ class CAccountTests(unittest.IsolatedAsyncioTestCase):
 		self.assertEqual(len(self.backend.userNames), MAX_USERNAMES)
 		self.assertNotIn(0, self.backend.userNames)
 		self.assertIn(MAX_USERNAMES + 49, self.backend.userNames)
+
+	async def test_create_group_calls_service_and_returns_chat_id(self):
+		service = AsyncMock()
+		chat = SimpleNamespace(id=77)
+		service.return_value = (chat, SimpleNamespace(id="m1"))
+		self.backend.client = MagicMock()
+		self.backend.client.is_connected = True
+		self.backend.client.create_group = service
+		result = await self.backend.create_group("Команда", [1, 2])
+		self.assertEqual(result, 77)
+		service.assert_awaited_once_with(name="Команда", participant_ids=[1, 2])
+
+	async def test_create_group_rejects_empty_name_and_uses_none_participants(self):
+		self.backend.client = MagicMock()
+		self.backend.client.is_connected = True
+		self.backend.client.create_group = AsyncMock(return_value=None)
+		with self.assertRaisesRegex(ValueError, "название"):
+			await self.backend.create_group("   ")
+		with self.assertRaisesRegex(RuntimeError, "не вернул новую группу"):
+			await self.backend.create_group("Команда")
+		self.backend.client.create_group.assert_awaited_once_with(name="Команда", participant_ids=None)
+
+	async def test_invite_users_calls_service_with_ids(self):
+		service = AsyncMock(return_value=None)
+		self.backend.client = MagicMock()
+		self.backend.client.is_connected = True
+		self.backend.client.invite_users_to_group = service
+		self.assertEqual(await self.backend.invite_users(77, [1, 2, "3"]), 77)
+		service.assert_awaited_once_with(chat_id=77, user_ids=[1, 2, 3])
+		with self.assertRaisesRegex(ValueError, "участники"):
+			await self.backend.invite_users(77, [])
+
+	async def test_remove_users_calls_service_with_ids(self):
+		service = AsyncMock(return_value=True)
+		self.backend.client = MagicMock()
+		self.backend.client.is_connected = True
+		self.backend.client.remove_users_from_group = service
+		self.assertEqual(await self.backend.remove_users(77, [1, 2]), 77)
+		service.assert_awaited_once_with(chat_id=77, user_ids=[1, 2], clean_msg_period=0)
+		with self.assertRaisesRegex(ValueError, "участники"):
+			await self.backend.remove_users(77, [])
+
+	async def test_join_group_calls_service_and_returns_chat_id(self):
+		service = AsyncMock(return_value=SimpleNamespace(id=88))
+		self.backend.client = MagicMock()
+		self.backend.client.is_connected = True
+		self.backend.client.join_group = service
+		self.assertEqual(await self.backend.join_group("https://t.me/invite"), 88)
+		service.assert_awaited_once_with(link="https://t.me/invite")
+		with self.assertRaisesRegex(ValueError, "ссылку"):
+			await self.backend.join_group("   ")
+
+	async def test_join_channel_calls_service_and_returns_chat_id(self):
+		service = AsyncMock(return_value=SimpleNamespace(id=55))
+		self.backend.client = MagicMock()
+		self.backend.client.is_connected = True
+		self.backend.client.join_channel = service
+		self.assertEqual(await self.backend.join_channel("https://t.me/ch"), 55)
+		service.assert_awaited_once_with(link="https://t.me/ch")
+
+	async def test_get_members_lists_chat_members_with_names(self):
+		service = AsyncMock(return_value=([SimpleNamespace(user_id=1), SimpleNamespace(user_id=2)], 0))
+		self.backend.client = MagicMock()
+		self.backend.client.is_connected = True
+		self.backend.client.get_chat_members = service
+		self.backend.userNames = {1: "Анна", 2: "Борис"}
+		self.assertEqual(await self.backend.get_members(77), [(1, "Анна"), (2, "Борис")])
+		service.assert_awaited_once_with(chat_id=77, count=200)
+
+	async def test_contacts_excludes_self_and_bots(self):
+		self.backend.myUserId = 99
+		self.backend.userNames = OrderedDict([(1, "Алиса"), (99, "Я"), (2, "Боб"), (10, "Утилита")])
+		self.backend.botIds = {10}
+		result = await self.backend.contacts()
+		self.assertEqual(result, [(1, "Алиса"), (2, "Боб")])

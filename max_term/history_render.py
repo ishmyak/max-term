@@ -32,9 +32,10 @@ class CHistoryLayout:
 	replyButtonRanges: list = field(default_factory=list)
 	pinnedRanges: list = field(default_factory=list)
 	shareRanges: list = field(default_factory=list)
+	searchRanges: list = field(default_factory=list)
 
 
-def build_history(messages, column_width, bThumbnails, bLoading=False, nThumbnailWidth=0, reactionSelector=None):
+def build_history(messages, column_width, bThumbnails, bLoading=False, nThumbnailWidth=0, reactionSelector=None, sSearch=""):
 	"""Построить layout истории.
 
 	messages — итерируемые CMessage в хронологическом порядке.
@@ -43,6 +44,8 @@ def build_history(messages, column_width, bThumbnails, bLoading=False, nThumbnai
 	только при bThumbnails.
 	nThumbnailWidth — допустимая ширина ряда превью в колонках.
 	reactionSelector — ключ (chatId, messageId) развёрнутого селектора реакций.
+	sSearch — регистронезависимый запрос поиска: вхождения подсвечиваются
+	(заполняется layout.searchRanges).
 	"""
 	layout = CHistoryLayout("")
 	lines = []
@@ -71,6 +74,15 @@ def build_history(messages, column_width, bThumbnails, bLoading=False, nThumbnai
 		sLine = format_message(replace(message, sender=sSender, images=[] if bThumbnails else message.images))
 		nSenderEnd = 6 + len(sSender) + 1
 		layout.senderRanges.append((nOffset + 6, nOffset + nSenderEnd, message.chatId, message.id))
+		if sSearch and sLine:
+			sLower = sLine.lower()
+			nFrom = 0
+			while True:
+				nPos = sLower.find(sSearch, nFrom)
+				if nPos < 0:
+					break
+				layout.searchRanges.append((nOffset + nPos, nOffset + nPos + len(sSearch)))
+				nFrom = nPos + len(sSearch)
 		if reactionSelector == (message.chatId, message.id):
 			# A text heart keeps terminal and prompt_toolkit cell widths aligned.
 			sControls = "[↩ " + " ".join(reaction_key(item) for item in REACTIONS) + "]"

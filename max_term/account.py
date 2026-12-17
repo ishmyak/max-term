@@ -150,6 +150,13 @@ class CAccountBackend(CBackendBase):
 					fileId=getattr(item, "file_id", None),
 					chatId=nChatId,
 					messageId=sMessageId))
+			elif sType == "STICKER":
+				# Стикер: показываем как изображение (url), а не маркер [STICKER].
+				sUrl = getattr(item, "url", None)
+				if sUrl:
+					images.append(CImage(sUrl, "Стикер"))
+				else:
+					sText += " [STICKER]"
 			else:
 				sText += f" [{sType}]"
 		return sText
@@ -713,6 +720,73 @@ class CAccountBackend(CBackendBase):
 		"""Контакт — бот или сервисный аккаунт (не человек)."""
 		return userId in self.botIds
 
+	async def contacts(self):
+		"""Контакты для пикеров участников: (id, имя), без себя и ботов."""
+		items = [(userId, sName) for userId, sName in self.userNames.items()
+			if userId != self.myUserId and userId not in self.botIds]
+		return sorted(items, key=lambda item: item[1].lower())
+
+	async def create_group(self, sName, participantIds=()):
+		"""Создать группу MAX; вернуть id нового чата."""
+		sName = (sName or "").strip()
+		if not sName:
+			raise ValueError("Укажите название группы.")
+		userIds = [int(item) for item in participantIds if item not in (None, "")]
+		result = await self.call_connected(lambda: self.client.create_group(name=sName, participant_ids=userIds or None))
+		if result is None:
+			raise RuntimeError("MAX не вернул новую группу.")
+		chat = result[0]
+		return chat.id
+
+	async def invite_users(self, chatId, userIds):
+		"""Пригласить пользователей в группу MAX."""
+		userIds = [int(item) for item in userIds if item not in (None, "")]
+		if not userIds:
+			raise ValueError("Не выбраны участники.")
+		await self.call_connected(lambda: self.client.invite_users_to_group(chat_id=int(chatId), user_ids=userIds))
+		return int(chatId)
+
+	async def remove_users(self, chatId, userIds):
+		"""Удалить пользователей из группы MAX."""
+		userIds = [int(item) for item in userIds if item not in (None, "")]
+		if not userIds:
+			raise ValueError("Не выбраны участники.")
+		await self.call_connected(lambda: self.client.remove_users_from_group(chat_id=int(chatId), user_ids=userIds, clean_msg_period=0))
+		return int(chatId)
+
+	async def join_group(self, sLink):
+		"""Вступить в группу MAX по ссылке-приглашению; вернуть id нового чата."""
+		sLink = (sLink or "").strip()
+		if not sLink:
+			raise ValueError("Укажите ссылку-приглашение.")
+		result = await self.call_connected(lambda: self.client.join_group(link=sLink))
+		if result is None:
+			raise RuntimeError("MAX не вернул группу.")
+		return result.id
+
+	async def join_channel(self, sLink):
+		"""Вступить в канал MAX по ссылке-приглашению; вернуть id нового чата."""
+		sLink = (sLink or "").strip()
+		if not sLink:
+			raise ValueError("Укажите ссылку-приглашение.")
+		result = await self.call_connected(lambda: self.client.join_channel(link=sLink))
+		if result is None:
+			raise RuntimeError("MAX не вернул канал.")
+		return result.id
+
+	async def get_members(self, chatId):
+		"""Участники чата (userId, имя) для пикера удаления из группы."""
+		items, _marker = await self.call_connected(
+			lambda: self.client.get_chat_members(chat_id=int(chatId), count=200))
+		members = []
+		for member in items:
+			userId = getattr(member, "user_id", None) or getattr(member, "id", None)
+			if userId is None:
+				continue
+			sName = self.userNames.get(userId) or getattr(member, "username", None) or f"Участник {userId}"
+			members.append((userId, sName))
+		return members
+
 	async def history(self, chatId, nCount=30):
 		async with self.reactionSyncLock:
 			nHistoryVersion = self.nReactionVersion
@@ -730,13 +804,23 @@ class CAccountBackend(CBackendBase):
 			if link is not None and getattr(link, "type", None) == "REPLY" and getattr(link, "message", None) is not None:
 				yield link.message.sender
 
-	async def send(self, chatId, sText, attachments=(), replyTo=None):
+	async def send(self, chatId, sText, attachments=(), replyTo=None, sendAt=None):
 		options = {}
 		if attachments:
-			from pymax import Photo
-			options["attachments"] = [Photo(path=str(item.path)) for item in attachments]
+			from pymax import File, Photo, Video
+			options["attachments"] = []
+			for item in attachments:
+				sKind = getattr(item, "kind", "image")
+				if sKind == "image":
+					options["attachments"].append(Photo(path=str(item.path)))
+				elif sKind == "video":
+					options["attachments"].append(Video(path=str(item.path)))
+				else:
+					options["attachments"].append(File(path=str(item.path)))
 		if replyTo is not None:
 			options["reply_to"] = int(replyTo)
+		if sendAt is not None:
+			options["send_at"] = sendAt
 		async def send():
 			if attachments:
 				from .uploads import CPhotoUploadService

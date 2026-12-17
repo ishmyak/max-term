@@ -45,9 +45,30 @@ class CNotificationTests(unittest.IsolatedAsyncioTestCase):
 					if bDuplicate:
 						terminal.remember(nChatId, [message])
 					await terminal.receive(message)
-					self.assertEqual(terminal.app.create_background_task.call_count, int(bNotify))
+					# Два фоновых задания при уведомлении: мигание окна + системный notify-send.
+					self.assertEqual(terminal.app.create_background_task.call_count, 2 if bNotify else 0)
 					self.assertEqual(terminal.messages[nChatId][message.id], message)
 					self.assertEqual(terminal.unread[nChatId], int(nChatId != 1 and not bDuplicate))
+
+	async def test_system_notify_invokes_notify_send(self):
+		terminal = CTerminal(CDemoBackend(), "test", input=DummyInput(), output=DummyOutput())
+		proc = MagicMock()
+		proc.wait = AsyncMock(return_value=0)
+		with patch("max_term.tui.shutil.which", return_value="/usr/bin/notify-send"), \
+			 patch("max_term.tui.asyncio.create_subprocess_exec", new=AsyncMock(return_value=proc)) as spawn:
+			await terminal.system_notify("max-term · Чат", "Иван: привет")
+		spawn.assert_awaited_once()
+		sArgs = spawn.await_args.args
+		self.assertEqual(sArgs[0], "notify-send")
+		self.assertIn("max-term", sArgs)
+		proc.wait.assert_awaited_once()
+
+	async def test_system_notify_skips_when_notify_send_missing(self):
+		terminal = CTerminal(CDemoBackend(), "test", input=DummyInput(), output=DummyOutput())
+		with patch("max_term.tui.shutil.which", return_value=None), \
+			 patch("max_term.tui.asyncio.create_subprocess_exec", new=AsyncMock()) as spawn:
+			await terminal.system_notify("t", "b")
+		spawn.assert_not_awaited()
 
 	async def test_flash_lasts_one_second_and_restores_saved_window_mode(self):
 		stream = StringIO()

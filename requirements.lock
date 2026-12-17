@@ -7,7 +7,7 @@ annotated-types==0.8.0
 attrs==26.1.0
 frozenlist==1.8.0
 idna==3.20
-maxapi-python==2.4.1
+maxapi-python==2.5.0
 msgpack==1.2.3
 multidict==7.1.0
 prompt_toolkit==3.0.53

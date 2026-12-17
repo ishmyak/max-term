@@ -13,6 +13,15 @@ from .images import image_format, MAX_DOWNLOAD
 class COutgoingImage:
 	path: Path
 	name: str
+	kind: str = "image"
+
+
+@dataclass
+class COutgoingFile:
+	"""Произвольный файл для отправки (не изображение): позже грузится как pymax File."""
+	path: Path
+	name: str
+	kind: str = "file"
 
 
 class COutgoingImages:

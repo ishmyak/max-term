@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """Сохранение последней темы и режима между запусками (--state-dir/theme.conf)."""
+import os
 import tempfile
 import unittest
+from unittest import mock
 
 from prompt_toolkit.input import DummyInput
 from prompt_toolkit.output import DummyOutput
@@ -26,7 +28,7 @@ class CThemePersistenceTests(unittest.TestCase):
 		terminal.save_theme_config()
 		conf = self.directory.name + "/" + THEME_CONFIG_NAME
 		with open(conf, encoding="utf-8") as file:
-			self.assertEqual(file.read(), "theme=tron\nmode=light\nreduce_motion=0\n")
+			self.assertEqual(file.read(), "theme=tron\nmode=light\nreduce_motion=0\nlayout=0\n")
 
 		restarted = make_terminal(self.directory.name)
 		self.assertEqual(restarted.sTheme, "tron")
@@ -74,11 +76,37 @@ class CThemePersistenceTests(unittest.TestCase):
 		restarted = make_terminal(self.directory.name)
 		self.assertTrue(restarted.bReduceMotion)
 
+	def test_layout_mode_persists_and_restores_chrome_visibility(self):
+		terminal = make_terminal(self.directory.name)
+		self.assertEqual(terminal.nLayoutMode, 0)
+		terminal.nLayoutMode = 1
+		terminal.save_theme_config()
+		restarted = make_terminal(self.directory.name)
+		self.assertEqual(restarted.nLayoutMode, 1)
+		self.assertFalse(restarted.bChromeVisible)
+
+	def test_out_of_range_layout_mode_clamps_to_valid_range(self):
+		with open(self.directory.name + "/" + THEME_CONFIG_NAME, "w", encoding="utf-8") as file:
+			file.write("theme=tron\nmode=light\nlayout=99\n")
+		terminal = make_terminal(self.directory.name)
+		self.assertEqual(terminal.nLayoutMode, 2)  # ограничен сверху 2
+		self.assertFalse(terminal.bChromeVisible)
+
 	def test_unknown_reduce_motion_falls_back_to_enabled(self):
 		with open(self.directory.name + "/" + THEME_CONFIG_NAME, "w", encoding="utf-8") as file:
 			file.write("theme=tron\nmode=light\nreduce_motion=maybe\n")
 		terminal = make_terminal(self.directory.name)
 		self.assertFalse(terminal.bReduceMotion)
+
+	def test_reduce_motion_defaults_from_env_when_no_config(self):
+		import os
+		with tempfile.TemporaryDirectory() as directory:
+			with mock.patch.dict(os.environ, {"MAX_TERM_REDUCE_MOTION": "1"}):
+				terminal = CTerminal(CDemoBackend(), "test", input=DummyInput(), output=DummyOutput(), sStateDir=directory)
+				self.assertTrue(terminal.bReduceMotion)
+			# Без переменной по умолчанию анимации включены.
+			terminal = CTerminal(CDemoBackend(), "test", input=DummyInput(), output=DummyOutput(), sStateDir=directory)
+			self.assertFalse(terminal.bReduceMotion)
 
 
 if __name__ == "__main__":

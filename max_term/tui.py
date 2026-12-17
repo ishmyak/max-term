@@ -3,8 +3,20 @@ import base64
 import logging
 from collections import defaultdict, OrderedDict
 from dataclasses import dataclass, replace
+import importlib.metadata as _metadata
 
 logger = logging.getLogger(__name__)
+
+# Действующая версия приложения. Читаем из установленного пакета; если проект
+# запущен из исходников без установки — подставляем актуальную литеральную.
+# Версионирование: «номер года. номер месяца. день. номер по порядку» (ГГГГ.ММ.ДД.Н).
+try:
+	APP_VERSION = _metadata.version("max-term")
+except _metadata.PackageNotFoundError:
+	APP_VERSION = "2026.12.17.3"
+
+# Заголовок попапа справки (F1) с выведенной версией приложения.
+HELP_TITLE = f"Справка: горячие клавиши · v{APP_VERSION}"
 
 
 # Частота фонового опроса присутствия контактов (страховка к push-событиям).
@@ -35,9 +47,19 @@ SCRIPT_PICKER_MAX_WIDTH = 52
 SCRIPT_PICKER_PADDING = 4
 SCRIPT_PICKER_COLUMN_GAP = 3
 SCRIPT_PICKER_HEIGHT = 10
+# Расширения медиа, прикрепляемых как видео-сообщение (pymax Video), а не документ.
+VIDEO_EXTENSIONS = frozenset({".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".mpg", ".mpeg", ".ogv", ".ts"})
 # Единый максимум ширины центрированных попапов-списков (темы/справка/закреплённые),
 # чтобы списки не прыгали по ширине между командами.
 POPUP_MAX_WIDTH = 62
+# Максимальная высота попапа справки (F1): чтобы он не растягивался на весь экран,
+# когда список хоткеев длиннее окна (остальное доступно прокруткой ↑↓/PgUp/PgDn).
+HELP_PICKER_MAX_HEIGHT = 24
+# Минимальная высота попапа справки на маленьких терминалах (запас по краям).
+HELP_PICKER_MIN_HEIGHT = 8
+# Максимальная ширина пикера вложений (изображения/файлы) и скриптов: эти попапы
+# содержат поля ввода и списки, на весь экран они растягиваться не должны.
+ATTACH_PICKER_MAX_WIDTH = 80
 THEME_MODES = {"dark": "Тёмная", "light": "Светлая"}
 # Имя файла в каталоге состояний (--state-dir): последняя выбранная тема и режим.
 THEME_CONFIG_NAME = "theme.conf"
@@ -57,6 +79,10 @@ FOOTER_ITEMS = [
 	("F10: выход", "exit"),
 	("F11: движ.", "reduce_motion"),
 ]
+
+# Индексы в FOOTER_ITEMS, после которых футер разбивается на группы разделителем
+# «|». Группы: «окно» (F1–F3), «контент/история» (F4–F6), «система» (F7–F11).
+FOOTER_GROUP_AFTER = (2, 5)
 
 # Краткая справка по хоткеям (показывается по F1): пары (клавиша, действие).
 HELP_ROWS = (
@@ -88,9 +114,16 @@ HELP_ROWS = (
 	("Alt+F", "Переслать последнее сообщение в чат"),
 	("Alt+M", "Отметить прочитанным до последнего сообщения"),
 	("Alt+E", "Редактировать последнее своё сообщение"),
+	("Alt+G", "Создать группу"),
+	("Alt+J", "Вступить по ссылке"),
+	("Alt+I", "Пригласить в открытую группу"),
+	("Alt+K", "Удалить участника из группы"),
+	("Alt+S", "Отложить отправку"),
 	("/", "Поиск чата"),
 	("Ctrl+F", "Поиск по истории"),
+	("Ctrl+N/P", "Следующее/предыдущее совпадение поиска"),
 	("Ctrl+G", "Перейти к дате (ДД.ММ.ГГГГ)"),
+	("Ctrl+S", "Сохранить копию вложения (в пикере F2)"),
 )
 
 # Палитра эмодзи для ввода в сообщение (кликабельная строка над композером).
@@ -109,6 +142,7 @@ from prompt_toolkit.filters import Condition, has_focus
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.key_binding.bindings.scroll import scroll_page_down, scroll_page_up
 from prompt_toolkit.layout import ConditionalContainer, Dimension, Float, FloatContainer, HSplit, Layout, VSplit, Window
+from prompt_toolkit.layout.containers import ScrollOffsets
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.layout import walk
 from prompt_toolkit.layout.margins import Margin
@@ -121,8 +155,9 @@ from prompt_toolkit.widgets import TextArea
 
 from .history_render import build_history
 from .model import CChat, file_marker, format_message, safe_text, REACTIONS, reaction_key
-from .outgoing import CClipboard, COutgoingImages
-from .logging_setup import get_log_path, get_error_revision
+from .outgoing import CClipboard, COutgoingFile, COutgoingImages
+from .images import image_format
+from .logging_setup import get_log_path, get_error_revision, get_error_text
 from .themes import DEFAULT_THEME, theme_names, theme_style
 from .thumbnails import CThumbnailRenderer, THUMBNAIL_COLUMNS, THUMBNAIL_INDENT
 
@@ -135,6 +170,9 @@ ERROR_POLL_SECONDS = 1.0
 
 # Сколько секунд показывать статус «Собеседник печатает…» до автосброса.
 TYPING_TIMEOUT_SECONDS = 3.0
+
+# Сколько секунд держать транзиентное сообщение статуса (flash) до авто-гашения.
+STATUS_FLASH_SECONDS = 5.0
 
 
 def single_line(value):
@@ -181,6 +219,7 @@ class CReactionProcessor(Processor):
 		shares = [(nStart, nStop) for nStart, nStop, sUrl in self.terminal.shareRanges if nStart < nEnd and nStop > nOffset]
 		replies = [(nStart, nStop) for nStart, nStop, *_ in self.terminal.replyLineRanges if nStart < nEnd and nStop > nOffset]
 		pins = [(nStart, nStop) for nStart, nStop, *_ in self.terminal.pinnedRanges if nStart < nEnd and nStop > nOffset]
+		search = [(nStart, nStop) for nStart, nStop in self.terminal.searchRanges if nStart < nEnd and nStop > nOffset]
 		fragments = []
 		sourceToDisplay = []
 		displayToSource = []
@@ -194,7 +233,8 @@ class CReactionProcessor(Processor):
 				bShare = any(nStart <= nOffset < nStop for nStart, nStop in shares)
 				bReply = any(nStart <= nOffset < nStop for nStart, nStop in replies)
 				bPin = any(nStart <= nOffset < nStop for nStart, nStop in pins)
-				fragments.append((sStyle + (" class:reaction.own" if bOwn else "") + (" class:reply" if bReply else "") + (" class:pin" if bPin else "") + (" class:link" if (bLink or bShare) else ""), sDisplay))
+				bSearch = any(nStart <= nOffset < nStop for nStart, nStop in search)
+				fragments.append((sStyle + (" class:reaction.own" if bOwn else "") + (" class:reply" if bReply else "") + (" class:pin" if bPin else "") + (" class:search.hit" if bSearch else "") + (" class:link" if (bLink or bShare) else ""), sDisplay))
 				displayToSource.extend([nSource] * len(sDisplay))
 				nSource += 1
 				nOffset += 1
@@ -251,6 +291,7 @@ class CTerminal:
 		self.bChromeVisible = True
 		self.nLayoutMode = 0
 		self.bErrorVisible = False
+		self.sErrorText = ""
 		self.errorTimer = None
 		self.errorTask = None
 		self.presenceTask = None
@@ -289,9 +330,25 @@ class CTerminal:
 		self.chatPickPreviousWindow = None
 		self.chatList = []
 		self.nChatPickIndex = 0
+		self.bCreateGroup = False
+		self.createGroupDraft = ""
+		self.bScheduleMode = False
+		self.scheduleDraftText = ""
+		self.bInvitePickerOpen = False
+		self.inviteList = []
+		self.nInviteIndex = 0
+		self.invitePreviousWindow = None
+		self.bJoinGroup = False
+		self.joinGroupDraft = ""
+		self.bRemovePickerOpen = False
+		self.removeList = []
+		self.nRemoveIndex = 0
+		self.removePreviousWindow = None
+		self.nHelpScroll = 0
 		self.themeNames = theme_names()
 		self.nThemeIndex = 0
-		self.sTheme, self.sThemeMode, self.bReduceMotion = self.load_theme_config()
+		self.sTheme, self.sThemeMode, self.bReduceMotion, self.nLayoutMode = self.load_theme_config()
+		self.bChromeVisible = self.nLayoutMode == 0
 		self.sThemeModeDraft = self.sThemeMode
 		try:
 			self.themeStyle = theme_style(self.sTheme, self.sThemeMode)
@@ -320,6 +377,7 @@ class CTerminal:
 		self.replyLineRanges = []
 		self.replyButtonRanges = []
 		self.pinnedRanges = []
+		self.searchRanges = []
 		self.replyTarget = None
 		self.thumbnailRanges = []
 		self.thumbnailRows = []
@@ -330,6 +388,8 @@ class CTerminal:
 		self.sImageProxy = sImageProxy
 		self.sImageCaFile = sImageCaFile
 		self.sStatus = "Загрузка чатов…"
+		self.sTransient = ""
+		self.transientTimer = None
 		self.composer = TextArea(
 			# Поле ввода растёт по мере набора (preferred из числа строк контента)
 			# вплоть до половины высоты окна; после отправки буфер очищается и
@@ -353,8 +413,12 @@ class CTerminal:
 		self.history.control = CImageHistoryControl(self.history.buffer, self.click_history, CReactionProcessor(self), self.scroll_history)
 		self.history.window.content = self.history.control
 		self.history.window.right_margins = [CTransparentScrollbar(self.history.window)]
-		self.chatControl = FormattedTextControl(self.chat_fragments, focusable=True, get_cursor_position=lambda: Point(0, self.nHighlighted))
-		self.chatWindow = Window(self.chatControl, wrap_lines=False, ignore_content_width=True)
+		self.chatControl = FormattedTextControl(self.chat_fragments, focusable=True, get_cursor_position=lambda: Point(0, self.highlighted_line()))
+		# Скроллируемый сайдбар: строку выделения держим в видимой области через
+		# позицию курсора (highlighted_line) и scroll_offsets с запасом по краям,
+		# чтобы выделенный чат не прилипал к верхней/нижней кромке окна.
+		self.chatWindow = Window(self.chatControl, wrap_lines=False, ignore_content_width=True,
+			scroll_offsets=ScrollOffsets(top=1, bottom=1), always_hide_cursor=True)
 		self.imageControl = FormattedTextControl(self.image_fragments, focusable=True, get_cursor_position=lambda: Point(0, self.nImageIndex))
 		imagePicker = HSplit([
 			Window(char="─", height=1, style="class:picker.border"),
@@ -419,14 +483,16 @@ class CTerminal:
 			Window(char="─", height=1, style="class:picker.border"),
 		], style="class:picker", modal=True)
 		self.helpControl = FormattedTextControl(self.help_fragments, focusable=True)
+		self.helpWindow = Window(self.helpControl, wrap_lines=False, ignore_content_width=True,
+			scroll_offsets=ScrollOffsets(top=1, bottom=1), always_hide_cursor=True)
 		helpPicker = HSplit([
 			Window(char="─", height=1, style="class:picker.border"),
 			VSplit([
 				Window(char="│", width=1, style="class:picker.border"),
 				HSplit([
-					Window(FormattedTextControl("Справка: горячие клавиши"), height=1, style="class:panel.title"),
-					Window(self.helpControl, wrap_lines=False, ignore_content_width=True),
-					Window(FormattedTextControl("F1 / Esc: закрыть"), height=1),
+					Window(FormattedTextControl(HELP_TITLE), height=1, style="class:panel.title"),
+					self.helpWindow,
+					Window(FormattedTextControl("F1 / Esc: закрыть · ↑↓/PgUp/PgDn: прокрутка"), height=1),
 				]),
 				Window(char="│", width=1, style="class:picker.border"),
 			]),
@@ -457,6 +523,36 @@ class CTerminal:
 					Window(FormattedTextControl("Переслать последнее сообщение"), height=1, style="class:panel.title"),
 					Window(self.chatPickControl, wrap_lines=False, ignore_content_width=True),
 					Window(FormattedTextControl("↑↓: выбор · Enter: переслать · Esc: закрыть"), height=1),
+				]),
+				Window(char="│", width=1, style="class:picker.border"),
+			]),
+			Window(char="─", height=1, style="class:picker.border"),
+		], style="class:picker", modal=True)
+		self.inviteControl = FormattedTextControl(self.invite_fragments, focusable=True,
+			get_cursor_position=lambda: Point(0, self.nInviteIndex))
+		invitePicker = HSplit([
+			Window(char="─", height=1, style="class:picker.border"),
+			VSplit([
+				Window(char="│", width=1, style="class:picker.border"),
+				HSplit([
+					Window(FormattedTextControl("Пригласить в группу"), height=1, style="class:panel.title"),
+					Window(self.inviteControl, wrap_lines=False, ignore_content_width=True),
+					Window(FormattedTextControl("↑↓: выбор · Enter: пригласить · Esc: закрыть"), height=1),
+				]),
+				Window(char="│", width=1, style="class:picker.border"),
+			]),
+			Window(char="─", height=1, style="class:picker.border"),
+		], style="class:picker", modal=True)
+		self.removeControl = FormattedTextControl(self.remove_fragments, focusable=True,
+			get_cursor_position=lambda: Point(0, self.nRemoveIndex))
+		removePicker = HSplit([
+			Window(char="─", height=1, style="class:picker.border"),
+			VSplit([
+				Window(char="│", width=1, style="class:picker.border"),
+				HSplit([
+					Window(FormattedTextControl("Удалить участника"), height=1, style="class:panel.title"),
+					Window(self.removeControl, wrap_lines=False, ignore_content_width=True),
+					Window(FormattedTextControl("↑↓: выбор · Enter: удалить · Esc: закрыть"), height=1),
 				]),
 				Window(char="│", width=1, style="class:picker.border"),
 			]),
@@ -545,18 +641,25 @@ class CTerminal:
 				Window(FormattedTextControl(self.visible_footer_fragments),
 					height=self.footer_height, wrap_lines=False),
 			], style="class:footer"), filter=Condition(lambda: self.bChromeVisible)),
-		]), floats=[Float(left=2, right=2, top=2, bottom=2, z_index=2,
+		]), floats=[Float(left=0, right=0, top=0, bottom=0, z_index=1,
+			transparent=Condition(lambda: self.bReduceMotion),
+			content=ConditionalContainer(Window(style="class:dim.overlay"),
+				filter=Condition(lambda: self.any_modal_open()))),
+			Float(width=lambda: min(ATTACH_PICKER_MAX_WIDTH, self.app.output.get_size().columns),
+			top=2, bottom=2, z_index=2,
 			content=ConditionalContainer(imagePicker, filter=Condition(lambda: self.bImagePickerOpen))),
 			self.scriptFloat,
 			self.clearFloat,
 			self.newMessagesFloat,
-			Float(left=2, right=2, top=2, height=6, z_index=2,
+			Float(width=lambda: min(ATTACH_PICKER_MAX_WIDTH, self.app.output.get_size().columns),
+				top=2, height=6, z_index=2,
 				content=ConditionalContainer(filePicker, filter=Condition(lambda: self.bFilePickerOpen))),
 			Float(width=lambda: min(POPUP_MAX_WIDTH, self.app.output.get_size().columns),
 				height=lambda: min(len(self.themeNames) + 5, self.app.output.get_size().rows),
 				z_index=3, content=ConditionalContainer(themePicker, filter=Condition(lambda: self.bThemePickerOpen))),
 			Float(width=lambda: min(POPUP_MAX_WIDTH, self.app.output.get_size().columns),
-				height=lambda: min(len(HELP_ROWS) + 4, self.app.output.get_size().rows),
+				height=lambda: min(len(HELP_ROWS) + 4, HELP_PICKER_MAX_HEIGHT,
+					max(HELP_PICKER_MIN_HEIGHT, self.app.output.get_size().rows - 6)),
 				z_index=3, content=ConditionalContainer(helpPicker, filter=Condition(lambda: self.bHelpPickerOpen))),
 			Float(width=lambda: min(POPUP_MAX_WIDTH, self.app.output.get_size().columns),
 				height=lambda: min(len(self.pinnedList) + 4, self.app.output.get_size().rows),
@@ -564,8 +667,16 @@ class CTerminal:
 			Float(width=lambda: min(POPUP_MAX_WIDTH, self.app.output.get_size().columns),
 				height=lambda: min(len(self.chatList) + 4, self.app.output.get_size().rows),
 				z_index=3, content=ConditionalContainer(chatPicker, filter=Condition(lambda: self.bChatPickerOpen))),
-			Float(left=0, top=0, width=1, height=1, z_index=100,
-				content=ConditionalContainer(Window(FormattedTextControl("●"), style="class:error.indicator"),
+			Float(width=lambda: min(POPUP_MAX_WIDTH, self.app.output.get_size().columns),
+				height=lambda: min(len(self.inviteList) + 4, self.app.output.get_size().rows),
+				z_index=3, content=ConditionalContainer(invitePicker, filter=Condition(lambda: self.bInvitePickerOpen))),
+			Float(width=lambda: min(POPUP_MAX_WIDTH, self.app.output.get_size().columns),
+				height=lambda: min(len(self.removeList) + 4, self.app.output.get_size().rows),
+				z_index=3, content=ConditionalContainer(removePicker, filter=Condition(lambda: self.bRemovePickerOpen))),
+			Float(left=0, top=0, width=lambda: min(max(6, len(self.sErrorText) + 2), self.app.output.get_size().columns),
+				height=1, z_index=100,
+				content=ConditionalContainer(Window(FormattedTextControl(lambda: "⚠ " + single_line(self.sErrorText)),
+					style="class:error.indicator", wrap_lines=False),
 					filter=Condition(lambda: self.bErrorVisible)))]), focused_element=self.composer)
 		baseStyle = Style.from_dict({})
 		self.app = Application(layout=layout, key_bindings=self.key_bindings(), full_screen=True, mouse_support=True,
@@ -655,7 +766,7 @@ class CTerminal:
 			self.set_status("У последнего сообщения нет текста для копирования")
 			return
 		self.copy_to_clipboard(sText)
-		self.set_status("Текст последнего сообщения скопирован")
+		self.flash("Текст последнего сообщения скопирован")
 
 	async def delete_message(self):
 		"""Удалить последнее сообщение открытого чата (Alt+D).
@@ -692,7 +803,7 @@ class CTerminal:
 			self.replyTarget = None
 		self.render_history()
 		self.app.invalidate()
-		self.set_status("Сообщение удалено" + (" (для себя)" if bForSelf else ""))
+		self.flash("Сообщение удалено" + (" (для себя)" if bForSelf else ""))
 
 	async def mark_open_chat_read(self):
 		"""Alt+M: отметить открытый чат прочитанным до последнего сообщения."""
@@ -718,7 +829,7 @@ class CTerminal:
 			return
 		self.unread[message.chatId] = 0
 		self.app.invalidate()
-		self.set_status("Отмечено прочитанным")
+		self.flash("Отмечено прочитанным")
 
 	def open_edit_mode(self):
 		"""Alt+E: начать редактирование последнего своего сообщения открытого чата.
@@ -778,7 +889,7 @@ class CTerminal:
 		self.composer.buffer.reset()
 		self.render_history()
 		self.app.invalidate()
-		self.set_status("Сообщение изменено")
+		self.flash("Сообщение изменено")
 
 	def cancel_edit_mode(self):
 		"""Esc в режиме редактирования: отменить и вернуть прежний черновик композера."""
@@ -795,6 +906,320 @@ class CTerminal:
 			self.composer.buffer.insert_text(sDraft)
 		self.app.invalidate()
 		self.set_status("Редактирование отменено")
+
+	def open_create_group(self):
+		"""Alt+G: начать ввод названия новой группы в композере."""
+		if self.bCreateGroup:
+			self.cancel_create_group()
+			return
+		self.createGroupDraft = self.composer.text
+		self.composer.buffer.reset()
+		self.bCreateGroup = True
+		self.app.layout.focus(self.composer)
+		self.app.invalidate()
+		self.set_status("Название группы: Enter — создать · Esc — отменить")
+
+	def cancel_create_group(self):
+		"""Esc в режиме создания группы: вернуть прежний черновик композера."""
+		self.bCreateGroup = False
+		self.composer.buffer.reset()
+		if self.createGroupDraft:
+			self.composer.buffer.insert_text(self.createGroupDraft)
+		self.createGroupDraft = ""
+		self.app.invalidate()
+		self.set_status("Создание группы отменено")
+
+	async def commit_create_group(self):
+		"""Enter в режиме создания группы: создать группу и открыть её."""
+		sName = self.composer.text.strip()
+		if not sName:
+			self.set_status("Укажите название группы")
+			return
+		self.bCreateGroup = False
+		self.createGroupDraft = ""
+		self.composer.buffer.reset()
+		self.set_status("Создаю группу…")
+		try:
+			nChatId = await self.backend.create_group(sName)
+		except NotImplementedError as error:
+			self.set_status(single_line(error))
+			return
+		except ValueError as error:
+			self.set_status(single_line(error))
+			return
+		except Exception:
+			logger.exception("Не удалось создать группу")
+			self.set_status("Не удалось создать группу. Проверьте соединение.")
+			return
+		await self.refresh_chats()
+		if nChatId in self.chats:
+			self.spawn(self.open_chat(nChatId))
+		self.flash(f"Группа «{single_line(sName)}» создана")
+
+	async def show_invite_picker(self):
+		"""Alt+I: открыть пикер контактов для приглашения в открытую группу."""
+		if self.chatId is None:
+			self.set_status("Сначала откройте группу")
+			return
+		if self.bInvitePickerOpen:
+			self.close_invite_picker()
+			return
+		try:
+			self.inviteList = await self.backend.contacts()
+		except NotImplementedError as error:
+			self.set_status(single_line(error))
+			return
+		if not self.inviteList:
+			self.set_status("Нет доступных контактов для приглашения")
+			return
+		self.nInviteIndex = 0
+		self.bInvitePickerOpen = True
+		self.invitePreviousWindow = self.app.layout.current_window
+		self.app.layout.focus(self.inviteControl)
+		self.app.invalidate()
+
+	def close_invite_picker(self):
+		"""Esc/Alt+I: закрыть пикер контактов."""
+		self.bInvitePickerOpen = False
+		if self.invitePreviousWindow in walk(self.app.layout.container):
+			self.app.layout.focus(self.invitePreviousWindow)
+		self.invitePreviousWindow = None
+		self.app.invalidate()
+
+	def move_invite_selection(self, nDelta):
+		self.nInviteIndex = max(0, min(len(self.inviteList) - 1, self.nInviteIndex + nDelta))
+
+	def invite_fragments(self):
+		"""Список контактов для приглашения (пикер Alt+I): выделение текущей строки."""
+		fragments = []
+		for nIndex, (nUserId, sName) in enumerate(self.inviteList):
+			def on_mouse(event, nRow=nIndex):
+				if event.event_type == MouseEventType.SCROLL_UP:
+					self.move_invite_selection(-1)
+				elif event.event_type == MouseEventType.SCROLL_DOWN:
+					self.move_invite_selection(1)
+				elif event.event_type == MouseEventType.MOUSE_UP and event.button == MouseButton.LEFT:
+					self.nInviteIndex = nRow
+					self.spawn(self.invite_selected())
+			sStyle = "class:chat.highlight" if nIndex == self.nInviteIndex else ""
+			if nIndex > 0:
+				fragments.append(("", "\n"))
+			sRowText = f" {sName}"
+			fragments.append((sStyle, sRowText, on_mouse))
+		return fragments
+
+	async def invite_selected(self):
+		"""Enter в пикере контактов: пригласить выбранного пользователя в группу."""
+		chatId = self.chatId
+		if not self.inviteList or chatId is None:
+			self.close_invite_picker()
+			return
+		nUserId, sName = self.inviteList[self.nInviteIndex]
+		self.close_invite_picker()
+		self.set_status("Приглашаю…")
+		try:
+			await self.backend.invite_users(chatId, [nUserId])
+		except NotImplementedError as error:
+			self.set_status(single_line(error))
+			return
+		except ValueError as error:
+			self.set_status(single_line(error))
+			return
+		except Exception:
+			logger.exception("Не удалось пригласить участника")
+			self.set_status("Не удалось пригласить участника. Проверьте соединение.")
+			return
+		self.flash(f"Приглашён {single_line(sName)}")
+
+	def open_join_group(self):
+		"""Alt+J: начать ввод ссылки-приглашения для вступления в группу/канал."""
+		if self.bJoinGroup:
+			self.cancel_join_group()
+			return
+		self.joinGroupDraft = self.composer.text
+		self.composer.buffer.reset()
+		self.bJoinGroup = True
+		self.app.layout.focus(self.composer)
+		self.app.invalidate()
+		self.set_status("Ссылка-приглашение: Enter — вступить · Esc — отменить")
+
+	def cancel_join_group(self):
+		"""Esc в режиме вступления: вернуть прежний черновик композера."""
+		self.bJoinGroup = False
+		self.composer.buffer.reset()
+		if self.joinGroupDraft:
+			self.composer.buffer.insert_text(self.joinGroupDraft)
+		self.joinGroupDraft = ""
+		self.app.invalidate()
+		self.set_status("Вступление отменено")
+
+	async def commit_join_group(self):
+		"""Enter в режиме вступления: вступить в группу/канал по ссылке."""
+		sLink = self.composer.text.strip()
+		if not sLink:
+			self.set_status("Укажите ссылку-приглашение")
+			return
+		self.bJoinGroup = False
+		self.joinGroupDraft = ""
+		self.composer.buffer.reset()
+		self.set_status("Вступаю…")
+		try:
+			nChatId = await self.backend.join_group(sLink)
+		except NotImplementedError as error:
+			self.set_status(single_line(error))
+			return
+		except ValueError as error:
+			self.set_status(single_line(error))
+			return
+		except Exception:
+			logger.exception("Не удалось вступить по ссылке")
+			self.set_status("Не удалось вступить по ссылке. Проверьте ссылку и соединение.")
+			return
+		await self.refresh_chats()
+		if nChatId in self.chats:
+			self.spawn(self.open_chat(nChatId))
+		self.flash("Вы вступили в группу/канал")
+
+	async def show_remove_picker(self):
+		"""Alt+K: открыть пикер участников открытой группы для удаления."""
+		if self.chatId is None:
+			self.set_status("Сначала откройте группу")
+			return
+		if self.bRemovePickerOpen:
+			self.close_remove_picker()
+			return
+		try:
+			members = await self.backend.get_members(self.chatId)
+		except NotImplementedError as error:
+			self.set_status(single_line(error))
+			return
+		# Не предлагаем удалить самого себя; оставляем только человека-участников.
+		self.removeList = [(nUserId, sName) for nUserId, sName in members
+			if nUserId != self.myUserId]
+		if not self.removeList:
+			self.set_status("Нет доступных участников для удаления")
+			return
+		self.nRemoveIndex = 0
+		self.bRemovePickerOpen = True
+		self.removePreviousWindow = self.app.layout.current_window
+		self.app.layout.focus(self.removeControl)
+		self.app.invalidate()
+
+	def close_remove_picker(self):
+		"""Esc/Alt+K: закрыть пикер участников."""
+		self.bRemovePickerOpen = False
+		if self.removePreviousWindow in walk(self.app.layout.container):
+			self.app.layout.focus(self.removePreviousWindow)
+		self.removePreviousWindow = None
+		self.app.invalidate()
+
+	def move_remove_selection(self, nDelta):
+		self.nRemoveIndex = max(0, min(len(self.removeList) - 1, self.nRemoveIndex + nDelta))
+
+	def remove_fragments(self):
+		"""Список участников (пикер Alt+K): выделение текущей строки."""
+		fragments = []
+		for nIndex, (nUserId, sName) in enumerate(self.removeList):
+			def on_mouse(event, nRow=nIndex):
+				if event.event_type == MouseEventType.SCROLL_UP:
+					self.move_remove_selection(-1)
+				elif event.event_type == MouseEventType.SCROLL_DOWN:
+					self.move_remove_selection(1)
+				elif event.event_type == MouseEventType.MOUSE_UP and event.button == MouseButton.LEFT:
+					self.nRemoveIndex = nRow
+					self.spawn(self.remove_selected())
+			sStyle = "class:chat.highlight" if nIndex == self.nRemoveIndex else ""
+			if nIndex > 0:
+				fragments.append(("", "\n"))
+			fragments.append((sStyle, f" {sName}", on_mouse))
+		return fragments
+
+	async def remove_selected(self):
+		"""Enter в пикере участников: удалить выбранного из открытой группы."""
+		chatId = self.chatId
+		if not self.removeList or chatId is None:
+			self.close_remove_picker()
+			return
+		nUserId, sName = self.removeList[self.nRemoveIndex]
+		self.close_remove_picker()
+		self.set_status("Удаляю…")
+		try:
+			await self.backend.remove_users(chatId, [nUserId])
+		except NotImplementedError as error:
+			self.set_status(single_line(error))
+			return
+		except ValueError as error:
+			self.set_status(single_line(error))
+			return
+		except Exception:
+			logger.exception("Не удалось удалить участника")
+			self.set_status("Не удалось удалить участника. Проверьте соединение.")
+			return
+		self.flash(f"Участник {single_line(sName)} удалён")
+
+	def open_schedule_mode(self):
+		"""Alt+S: отложить отправку черновика композера на N минут."""
+		if self.bScheduleMode:
+			self.cancel_schedule_mode()
+			return
+		if not self.composer.text.strip():
+			self.set_status("Сначала напечатайте сообщение")
+			return
+		if self.chatId is None or self.chatId not in self.ready:
+			self.set_status("Выберите чат и дождитесь загрузки истории")
+			return
+		self.scheduleDraftText = self.composer.text
+		self.composer.buffer.reset()
+		self.bScheduleMode = True
+		self.app.layout.focus(self.composer)
+		self.app.invalidate()
+		self.set_status("Задержка (минут): Enter: отправить отложенно · Esc: отмена")
+
+	def cancel_schedule_mode(self):
+		"""Esc в режиме отложенной отправки: вернуть черновик."""
+		self.bScheduleMode = False
+		self.composer.buffer.reset()
+		if self.scheduleDraftText:
+			self.composer.buffer.insert_text(self.scheduleDraftText)
+		self.scheduleDraftText = ""
+		self.app.invalidate()
+		self.set_status("Отложенная отправка отменена")
+
+	async def commit_schedule(self):
+		"""Enter в режиме отложенной отправки: запланировать отправку черновика."""
+		from datetime import timedelta
+		chatId = self.chatId
+		sText = self.scheduleDraftText
+		sMinutes = self.composer.text.strip()
+		self.bScheduleMode = False
+		self.scheduleDraftText = ""
+		self.composer.buffer.reset()
+		if chatId is None or chatId not in self.ready:
+			self.set_status("Выберите чат и дождитесь загрузки истории")
+			return
+		nMinutes = 0
+		if sMinutes:
+			try:
+				nMinutes = int(sMinutes)
+			except ValueError:
+				self.set_status("Задержка должна быть целым числом минут")
+				return
+			if nMinutes <= 0:
+				self.set_status("Задержка должна быть больше нуля минут")
+				return
+		self.flash(f"Отложено на {nMinutes} мин." if nMinutes else "Сообщение отправлено")
+		sendAt = timedelta(minutes=nMinutes) if nMinutes else None
+		try:
+			await self.backend.send(chatId, sText, sendAt=sendAt)
+		except NotImplementedError as error:
+			self.set_status(single_line(error))
+			return
+		except ValueError as error:
+			self.set_status(single_line(error))
+			return
+		except Exception:
+			logger.exception("Не удалось отправить отложенно")
+			self.set_status("Не удалось отправить отложенно. Проверьте соединение.")
 
 	def chat_pick_fragments(self):
 		"""Список чатов для пересылки (пикер Alt+F): выделение текущей строки."""
@@ -885,7 +1310,7 @@ class CTerminal:
 			logger.exception("Не удалось переслать сообщение")
 			self.set_status("Не удалось переслать сообщение. Проверьте соединение.")
 			return
-		self.set_status(f"Сообщение перенесено в чат {sName}")
+		self.flash(f"Сообщение перенесено в чат {sName}")
 		self.app.invalidate()
 
 	def cancel_reply(self):
@@ -919,6 +1344,11 @@ class CTerminal:
 		if self.thumbnails:
 			self.thumbnails.render(self.history.window, self.history.document, self.thumbnailRows,
 				self.bImagePickerOpen or self.bFilePickerOpen or self.bScriptPickerOpen or self.bThemePickerOpen)
+
+	def any_modal_open(self):
+		return (self.bImagePickerOpen or self.bFilePickerOpen or self.bScriptPickerOpen
+			or self.bThemePickerOpen or self.bHelpPickerOpen or self.bPinnedPickerOpen
+			or self.bChatPickerOpen or self.bInvitePickerOpen or self.bRemovePickerOpen)
 
 	def prepare_render(self, app):
 		if self.thumbnails:
@@ -1030,6 +1460,11 @@ class CTerminal:
 			buttons.append(("class:footer.key", " ○ Авто ", self.footer_click("online")))
 		buttons.extend(("class:footer.key", " " + self._footer_label(sAction) + " ", self.footer_click(sAction))
 			for sLabel, sAction in FOOTER_ITEMS)
+		# Вставляем приглушённые разделители «|» между логическими группами клавиш.
+		# Индексы FOOTER_GROUP_AFTER заданы по FOOTER_ITEMS; в buttons перед ними
+		# стоит кнопка статуса, поэтому сдвиг на +2.
+		for nBoundary in sorted(FOOTER_GROUP_AFTER, reverse=True):
+			buttons.insert(nBoundary + 2, ("class:footer.sep", " | "))
 		if nWidth is None:
 			fragments = []
 			nColumn = 0
@@ -1115,10 +1550,34 @@ class CTerminal:
 			parts.append("Обновление…")
 		return " · ".join(parts) or None
 
+	def _truncate(self, sText, nWidth):
+		"""Обрезает строку до nWidth колонок, добавляя «…» вместо жёсткого обрыва."""
+		if nWidth <= 0:
+			return ""
+		if len(sText) <= nWidth:
+			return sText
+		if nWidth == 1:
+			return "…"
+		return sText[: nWidth - 1] + "…"
+
+	def total_unread(self):
+		"""Суммарное число непрочитанных сообщений по всем чатам."""
+		return sum(self.unread.values())
+
 	def status_fragments(self):
-		"""Статусная строка: основной статус + невытесняющий индикатор фоновых задач."""
-		fragments = [("", " " + single_line(self.sStatus))]
+		"""Статусная строка: глобальный счётчик непрочитанных + транзиентное/основное
+		сообщение + невытесняющий индикатор фоновых задач. Текст усекается по ширине
+		терминала «…» вместо обрыва; индикатор фоновых задач сохраняется приоритетнее
+		хвоста основного сообщения."""
+		sMsg = self.sTransient if self.sTransient else self.sStatus
 		sBackground = self.background_status()
+		nWidth = self.app.output.get_size().columns
+		nUnread = self.total_unread()
+		# Глобальный счётчик непрочитанных — короткий приоритетный префикс.
+		sBadge = f"🔵{nUnread} " if nUnread else ""
+		nMain = max(12, nWidth - 1 - len(sBadge) - (len(sBackground) + 3 if sBackground else 0))
+		fragments = [("class:status.unread", sBadge)] if sBadge else []
+		fragments.append(("", " " + self._truncate(single_line(sMsg), nMain)))
 		if sBackground:
 			fragments.append(("class:status.loading", " · " + sBackground))
 		return fragments
@@ -1165,6 +1624,7 @@ class CTerminal:
 		"""F3/клик «F3: панели»: цикл раскладок (всё видно, …, хром скрыт)."""
 		self.nLayoutMode = (self.nLayoutMode + 1) % 3
 		self.bChromeVisible = self.nLayoutMode == 0
+		self.save_theme_config()
 		self.app.invalidate()
 
 	def chat_title(self):
@@ -1271,6 +1731,30 @@ class CTerminal:
 		self.app.layout.focus(self.history)
 		self.render_history(bFollowNew=True)
 
+	def goto_search_match(self, nDirection):
+		"""Перейти к следующему (1) / предыдущему (-1) совпадению поиска в истории."""
+		aRanges = sorted(self.searchRanges)
+		if not aRanges:
+			self.set_status("Совпадений нет")
+			return
+		nCursor = self.history.buffer.document.cursor_position
+		nTarget = None
+		if nDirection > 0:
+			for nStart, nStop in aRanges:
+				if nStart > nCursor:
+					nTarget = nStart
+					break
+			if nTarget is None:
+				nTarget = aRanges[0][0]
+		else:
+			aPrev = [nStart for nStart, _ in aRanges if nStart < nCursor]
+			nTarget = aPrev[-1] if aPrev else aRanges[-1][0]
+		self.history.buffer.cursor_position = nTarget
+		nRow, _ = self.history.document.translate_index_to_position(nTarget)
+		self.history.window.vertical_scroll, self.history.window.vertical_scroll_2 = nRow, 0
+		self.bAtHistoryEnd = nRow == self.history.document.line_count - 1
+		self.app.invalidate()
+
 	def open_date_filter(self):
 		"""Ctrl+G: открыть поле ввода даты для перехода по истории."""
 		if self.chatId is None:
@@ -1303,20 +1787,29 @@ class CTerminal:
 		nTs = int(dt.replace(tzinfo=timezone.utc).timestamp() * 1000)
 		return nTs
 
-	def goto_date(self):
-		"""Enter в поле даты: прокрутить историю к первому сообщению не раньше даты."""
+	async def goto_date(self):
+		"""Enter в поле даты: прокрутить к сообщению не раньше даты; если оно старше
+		загруженной истории — догрузить более ранние сообщения и повторить."""
 		nTarget = self._date_to_ts(self.dateFilter.text)
 		if nTarget is None:
 			self.set_status("Дата введена неверно. Формат: ДД.ММ.ГГГГ")
 			return
 		chatId = self.chatId
-		messages = self.messages.get(chatId, {})
-		# Первое сообщение, чей день (или время) не раньше целевой даты.
-		targetMsg = None
-		for message in sorted(messages.values(), key=lambda item: item.timestamp or 0):
-			if message.timestamp and message.timestamp >= nTarget:
-				targetMsg = message
-				break
+		def find():
+			# Первое сообщение, чей день (или время) не раньше целевой даты.
+			for message in sorted(self.messages.get(chatId, {}).values(), key=lambda item: item.timestamp or 0):
+				if message.timestamp and message.timestamp >= nTarget:
+					return message
+			return None
+		targetMsg = find()
+		nAttempt = 0
+		while targetMsg is None and nAttempt < 4 and chatId in self.ready:
+			nAttempt += 1
+			self.set_status("Загружаю более ранние сообщения…")
+			await self.open_chat(chatId, 50 + nAttempt * 50)
+			if self.chatId != chatId:
+				return
+			targetMsg = find()
 		if targetMsg is None:
 			self.set_status("В загруженной истории нет сообщений с этой даты. F4: загрузить больше.")
 			self.close_date_filter()
@@ -1339,55 +1832,112 @@ class CTerminal:
 		self.set_status("Сообщение уже убрано из видимой истории. F4: загрузить больше сообщений.")
 		return False
 
+	def chat_preview(self, chat):
+		"""Превью последнего сообщения чата (одна строка, усечённая по ширине сайдбара)."""
+		sPreview = ""
+		dMessages = self.messages.get(chat.id, {})
+		if dMessages:
+			last = max(dMessages.values(), key=lambda message: message.timestamp)
+			# Сообщение без текста (только вложение) — показываем маркер по типу.
+			sText = last.text or ""
+			if not sText and (last.images or last.files):
+				sPreview = "📎 Вложение"
+			elif getattr(last, "sender", "") and last.sender != "Вы":
+				sPreview = f"{last.sender}: {sText}"
+			else:
+				sPreview = sText
+		sPreview = single_line(sPreview)
+		nMax = max(8, self.app.output.get_size().columns // 5) - 2
+		if len(sPreview) > nMax:
+			sPreview = sPreview[:max(1, nMax - 1)] + "…"
+		return sPreview
+
+	def highlighted_line(self):
+		"""Визуальная строка в списке чатов, с которой начинается выделенный чат.
+
+		Совпадает с раскладкой chat_fragments (тех же групп и шапок): каждый чат —
+		строка имени плюс при наличии превью ещё одна; при двух группах между ними
+		идёт строка-заголовок. Служит позицией курсора, чтобы скролл сайдбара
+		удерживал выделенный чат в видимой области.
+		"""
+		chats = self.visible_chats()
+		if not chats:
+			return 0
+		self.nHighlighted = min(self.nHighlighted, len(chats) - 1)
+		highlightedId = chats[self.nHighlighted].id
+		groups = [(sTitle, groupChats) for sTitle, groupChats in self.chat_groups() if groupChats]
+		bShowHeaders = len(groups) > 1
+		line = 0
+		for sTitle, groupChats in groups:
+			if bShowHeaders:
+				line += 1  # строка-заголовок группы
+			for chat in groupChats:
+				if chat.id == highlightedId:
+					return line
+				line += 1  # имя чата
+				if self.chat_preview(chat):
+					line += 1  # строка превью
+		return 0
+
+	def chat_groups(self):
+		"""Разбивает видимые чаты на группы для сайдбара: непрочитанные и остальные."""
+		chats = self.visible_chats()
+		unreadChats = [chat for chat in chats if self.unread[chat.id]]
+		readChats = [chat for chat in chats if not self.unread[chat.id]]
+		return (("Непрочитанные", unreadChats), ("Остальные", readChats))
+
 	def chat_fragments(self):
 		chats = self.visible_chats()
 		if not chats:
 			return [("", "Нет чатов")]
 		self.nHighlighted = min(self.nHighlighted, len(chats) - 1)
+		chatIndexOf = {chat.id: nIndex for nIndex, chat in enumerate(chats)}
+		highlightedId = chats[self.nHighlighted].id
+		groups = [(sTitle, groupChats) for sTitle, groupChats in self.chat_groups() if groupChats]
+		# Заголовки групп показываем только когда есть и непрочитанные, и остальные —
+		# в единственной группе шапка была бы лишним шумом.
+		bShowHeaders = len(groups) > 1
 		fragments = []
-		for nIndex, chat in enumerate(chats):
-			sStyle = "class:chat.current" if chat.id == self.chatId else ""
-			if nIndex == self.nHighlighted:
-				sStyle = "class:chat.highlight"
-			sUnread = f"({self.unread[chat.id]}) " if self.unread[chat.id] else ""
-			nAttachments = self.chat_attachment_count(chat.id)
-			sAttachments = f" [📎{nAttachments}]" if nAttachments else ""
-			sPrefix = "› " if chat.id == self.chatId else "  "
-			def on_mouse(event, chatId=chat.id, nRow=nIndex):
-				if event.button == MouseButton.LEFT and event.event_type == MouseEventType.MOUSE_UP:
-					self.nHighlighted = nRow
-					self.spawn(self.open_chat(chatId))
-					return None
-				return NotImplemented
-			fragments.append((sStyle, sPrefix + sUnread + single_line(chat.title) + sAttachments, on_mouse))
-			if chat.nContactId is not None and not self.backend.is_bot(chat.nContactId):
-				# Индикатор после имени, чтобы текст всех чатов начинался с одной колонки.
-				bOnline = self.backend.is_online(chat.nContactId)
-				fragments.append((("class:chat.online" if bOnline else "class:chat.offline"), " ●" if bOnline else " ○", on_mouse))
-			# Превью последнего сообщения — вторая строка чата. Стиль повторяет
-			# строку имени, чтобы выделение/текущий чат охватывал обе строки;
-			# у обычного чата превью приглушено через class:chat.preview.
-			sPreview = ""
-			dMessages = self.messages.get(chat.id, {})
-			if dMessages:
-				last = max(dMessages.values(), key=lambda message: message.timestamp)
-				# Сообщение без текста (только вложение) — показываем маркер по типу.
-				sText = last.text or ""
-				if not sText and (last.images or last.files):
-					sPreview = "📎 Вложение"
-				elif getattr(last, "sender", "") and last.sender != "Вы":
-					sPreview = f"{last.sender}: {sText}"
-				else:
-					sPreview = sText
-			sPreview = single_line(sPreview)
-			nMax = max(8, self.app.output.get_size().columns // 5) - 2
-			if len(sPreview) > nMax:
-				sPreview = sPreview[:max(1, nMax - 1)] + "…"
-			if sPreview:
-				sPreviewStyle = sStyle if sStyle else "class:chat.preview"
-				fragments.append((sPreviewStyle, "\n  " + sPreview, on_mouse))
-			if nIndex < len(chats) - 1:
-				fragments.append(("", "\n"))
+		bFirst = True
+		for sTitle, groupChats in groups:
+			if bShowHeaders:
+				if not bFirst:
+					fragments.append(("", "\n"))
+				bFirst = False
+				fragments.append(("class:group.header", f"— {sTitle} —"))
+			for chat in groupChats:
+				if not bFirst:
+					fragments.append(("", "\n"))
+				bFirst = False
+				nIndex = chatIndexOf[chat.id]
+				sStyle = "class:chat.current" if chat.id == self.chatId else ""
+				if chat.id == highlightedId:
+					sStyle = "class:chat.highlight"
+				sUnread = f"({self.unread[chat.id]}) " if self.unread[chat.id] else ""
+				nAttachments = self.chat_attachment_count(chat.id)
+				sAttachments = f" [📎{nAttachments}]" if nAttachments else ""
+				sPrefix = "› " if chat.id == self.chatId else "  "
+				def on_mouse(event, chatId=chat.id, nRow=nIndex):
+					if event.button == MouseButton.LEFT and event.event_type == MouseEventType.MOUSE_UP:
+						self.nHighlighted = nRow
+						self.spawn(self.open_chat(chatId))
+						return None
+					return NotImplemented
+				fragments.append((sStyle, sPrefix + sUnread + single_line(chat.title) + sAttachments, on_mouse))
+				if chat.nContactId is not None and not self.backend.is_bot(chat.nContactId):
+					# Индикатор после имени, чтобы текст всех чатов начинался с одной колонки.
+					bOnline = self.backend.is_online(chat.nContactId)
+					fragments.append((("class:chat.online" if bOnline else "class:chat.offline"), " ●" if bOnline else " ○", on_mouse))
+				# Превью последнего сообщения — вторая строка чата. Стиль повторяет
+				# строку имени, чтобы выделение/текущий чат охватывал обе строки;
+				# у обычного чата превью приглушено через class:chat.preview.
+				sPreview = self.chat_preview(chat)
+				if sPreview:
+					sPreviewStyle = sStyle if sStyle else "class:chat.preview"
+					# Превью — вторая строка чата: отступ глубже строки имени (имя начинается
+					# с колонки 2), плюс димированный маркер-стрелка, чтобы визуально
+					# отделить текст последнего сообщения от наименования группы/контакта.
+					fragments.append((sPreviewStyle, "\n   » " + sPreview, on_mouse))
 		return fragments
 
 	def chat_attachment_count(self, chatId):
@@ -1435,11 +1985,16 @@ class CTerminal:
 				else:
 					self.filePath.buffer.start_completion(select_first=True)
 				return
-			if self.bImagePickerOpen or self.bFilePickerOpen or self.bScriptPickerOpen or self.bThemePickerOpen or self.bChatPickerOpen:
+			if self.bImagePickerOpen or self.bFilePickerOpen or self.bScriptPickerOpen or self.bThemePickerOpen or self.bChatPickerOpen or self.bInvitePickerOpen or self.bRemovePickerOpen:
 				return
+			# Цикл панелей: композер → сайдбар → история → композер.
 			if event.app.layout.has_focus(self.composer):
 				self.show_chats()
-			event.app.layout.focus(self.chatWindow if event.app.layout.has_focus(self.composer) else self.composer)
+				event.app.layout.focus(self.chatWindow)
+			elif event.app.layout.has_focus(self.chatWindow):
+				event.app.layout.focus(self.history)
+			else:
+				event.app.layout.focus(self.composer)
 
 		@bindings.add("s-tab")
 		def previous_panel(event):
@@ -1455,6 +2010,18 @@ class CTerminal:
 				return
 			if self.bChatPickerOpen:
 				self.close_forward_picker()
+				return
+			if self.bInvitePickerOpen:
+				self.close_invite_picker()
+				return
+			if self.bCreateGroup:
+				self.cancel_create_group()
+				return
+			if self.bJoinGroup:
+				self.cancel_join_group()
+				return
+			if self.bScheduleMode:
+				self.cancel_schedule_mode()
 				return
 			if self.bEditing:
 				self.cancel_edit_mode()
@@ -1536,13 +2103,21 @@ class CTerminal:
 		def close_history_search(event):
 			self.close_history_search()
 
+		@bindings.add("c-n", filter=has_focus(self.historySearch))
+		def search_next_match(event):
+			self.goto_search_match(1)
+
+		@bindings.add("c-p", filter=has_focus(self.historySearch))
+		def search_prev_match(event):
+			self.goto_search_match(-1)
+
 		@bindings.add("c-g")
 		def open_date_goto(event):
 			self.open_date_filter()
 
 		@bindings.add("enter", filter=has_focus(self.dateFilter))
 		def apply_date(event):
-			self.goto_date()
+			self.spawn(self.goto_date())
 
 		@bindings.add("escape", filter=has_focus(self.dateFilter))
 		def cancel_date(event):
@@ -1582,12 +2157,32 @@ class CTerminal:
 		def edit_last_message(event):
 			self.open_edit_mode()
 
+		@bindings.add("escape", "g")
+		def create_group(event):
+			self.open_create_group()
+
+		@bindings.add("escape", "j")
+		def join_group(event):
+			self.open_join_group()
+
+		@bindings.add("escape", "i")
+		def invite_user(event):
+			self.spawn(self.show_invite_picker())
+
+		@bindings.add("escape", "k")
+		def remove_member(event):
+			self.spawn(self.show_remove_picker())
+
+		@bindings.add("escape", "s")
+		def schedule_send(event):
+			self.open_schedule_mode()
+
 		@bindings.add("c-c")
 		def clear_input(event):
 			if event.app.current_buffer.selection_state is not None:
 				self.copy_selection()
 				return
-			if self.bImagePickerOpen or self.bFilePickerOpen or self.bScriptPickerOpen or self.bThemePickerOpen or self.bChatPickerOpen:
+			if self.bImagePickerOpen or self.bFilePickerOpen or self.bScriptPickerOpen or self.bThemePickerOpen or self.bChatPickerOpen or self.bInvitePickerOpen or self.bRemovePickerOpen:
 				return
 			self.composer.buffer.reset()
 
@@ -1645,6 +2240,30 @@ class CTerminal:
 		def run_selected_script(event):
 			self.spawn(self.run_script(self.scriptNames[self.nScriptIndex]))
 
+		@bindings.add("escape", filter=has_focus(self.scriptControl))
+		def close_script_on_escape(event):
+			self.close_script_picker()
+
+		@bindings.add("escape", filter=has_focus(self.helpControl))
+		def close_help_on_escape(event):
+			self.close_help()
+
+		@bindings.add("up", filter=has_focus(self.helpControl))
+		def help_scroll_up(event):
+			self.scroll_help(-1)
+
+		@bindings.add("down", filter=has_focus(self.helpControl))
+		def help_scroll_down(event):
+			self.scroll_help(1)
+
+		@bindings.add("pageup", filter=has_focus(self.helpControl))
+		def help_scroll_page_up(event):
+			self.scroll_help(-max(1, self.help_picker_content_height()))
+
+		@bindings.add("pagedown", filter=has_focus(self.helpControl))
+		def help_scroll_page_down(event):
+			self.scroll_help(max(1, self.help_picker_content_height()))
+
 		@bindings.add("escape", "p")
 		def open_pinned_picker(event):
 			self.show_pinned_picker()
@@ -1681,6 +2300,38 @@ class CTerminal:
 		def close_forward_on_escape(event):
 			self.close_forward_picker()
 
+		@bindings.add("up", filter=has_focus(self.inviteControl))
+		def previous_invite_contact(event):
+			self.move_invite_selection(-1)
+
+		@bindings.add("down", filter=has_focus(self.inviteControl))
+		def next_invite_contact(event):
+			self.move_invite_selection(1)
+
+		@bindings.add("enter", filter=has_focus(self.inviteControl))
+		def choose_invite_contact(event):
+			self.spawn(self.invite_selected())
+
+		@bindings.add("escape", filter=has_focus(self.inviteControl))
+		def close_invite_on_escape(event):
+			self.close_invite_picker()
+
+		@bindings.add("up", filter=has_focus(self.removeControl))
+		def previous_remove_member(event):
+			self.move_remove_selection(-1)
+
+		@bindings.add("down", filter=has_focus(self.removeControl))
+		def next_remove_member(event):
+			self.move_remove_selection(1)
+
+		@bindings.add("enter", filter=has_focus(self.removeControl))
+		def choose_remove_member(event):
+			self.spawn(self.remove_selected())
+
+		@bindings.add("escape", filter=has_focus(self.removeControl))
+		def close_remove_on_escape(event):
+			self.close_remove_picker()
+
 		@bindings.add("up", filter=has_focus(self.themeControl))
 		def previous_theme(event):
 			self.move_theme_selection(-1)
@@ -1713,9 +2364,53 @@ class CTerminal:
 		def next_image(event):
 			self.nImageIndex = min(len(self.imageChoices) - 1, self.nImageIndex + 1)
 
+		# Ctrl+P/Ctrl+N — навигация в пикерах (вверх/вниз как у стрелок).
+		pickersFocus = (has_focus(self.themeControl) | has_focus(self.scriptControl)
+			| has_focus(self.pinnedControl) | has_focus(self.chatPickControl) | has_focus(self.imageControl)
+			| has_focus(self.inviteControl) | has_focus(self.removeControl))
+		@bindings.add("c-p", filter=pickersFocus)
+		def picker_prev_ctrl_p(event):
+			if event.app.layout.has_focus(self.themeControl):
+				self.move_theme_selection(-1)
+			elif event.app.layout.has_focus(self.scriptControl):
+				if self.nScriptIndex >= 2:
+					self.nScriptIndex -= 2
+			elif event.app.layout.has_focus(self.pinnedControl):
+				self.move_pinned_selection(-1)
+			elif event.app.layout.has_focus(self.chatPickControl):
+				self.nChatPickIndex = max(0, self.nChatPickIndex - 1)
+			elif event.app.layout.has_focus(self.imageControl):
+				self.nImageIndex = max(0, self.nImageIndex - 1)
+			elif event.app.layout.has_focus(self.inviteControl):
+				self.move_invite_selection(-1)
+			elif event.app.layout.has_focus(self.removeControl):
+				self.move_remove_selection(-1)
+
+		@bindings.add("c-n", filter=pickersFocus)
+		def picker_next_ctrl_n(event):
+			if event.app.layout.has_focus(self.themeControl):
+				self.move_theme_selection(1)
+			elif event.app.layout.has_focus(self.scriptControl):
+				if self.nScriptIndex + 2 < len(self.scriptNames):
+					self.nScriptIndex += 2
+			elif event.app.layout.has_focus(self.pinnedControl):
+				self.move_pinned_selection(1)
+			elif event.app.layout.has_focus(self.chatPickControl):
+				self.nChatPickIndex = min(max(0, len(self.chatList) - 1), self.nChatPickIndex + 1)
+			elif event.app.layout.has_focus(self.imageControl):
+				self.nImageIndex = min(len(self.imageChoices) - 1, self.nImageIndex + 1)
+			elif event.app.layout.has_focus(self.inviteControl):
+				self.move_invite_selection(1)
+			elif event.app.layout.has_focus(self.removeControl):
+				self.move_remove_selection(1)
+
 		@bindings.add("enter", filter=has_focus(self.imageControl))
 		def view_image(event):
 			self.spawn(self.open_image())
+
+		@bindings.add("c-s", filter=has_focus(self.imageControl))
+		def save_image_copy(event):
+			self.spawn(self.save_current_attachment())
 
 		@bindings.add("f5")
 		def refresh(event):
@@ -1734,6 +2429,9 @@ class CTerminal:
 			if self.bImagePickerOpen:
 				self.nImageIndex = max(0, self.nImageIndex - 10)
 				return
+			if event.app.layout.has_focus(self.chatControl):
+				self.nHighlighted = max(0, self.nHighlighted - 10)
+				return
 			event.app.layout.focus(self.history)
 			scroll_page_up(event)
 
@@ -1744,6 +2442,9 @@ class CTerminal:
 				return
 			if self.bImagePickerOpen:
 				self.nImageIndex = min(len(self.imageChoices) - 1, self.nImageIndex + 10)
+				return
+			if event.app.layout.has_focus(self.chatControl):
+				self.nHighlighted = min(max(0, len(self.visible_chats()) - 1), self.nHighlighted + 10)
 				return
 			event.app.layout.focus(self.history)
 			scroll_page_down(event)
@@ -1795,12 +2496,49 @@ class CTerminal:
 		self.attachmentDrafts[chatId].append(image)
 		self.set_status("Изображение прикреплено. Enter: отправить · F6: ещё файл · Alt+X: убрать")
 
+	def stage_file(self, chatId, sPath):
+		"""Прикрепить не-изображение (видео, документ, архив и т.п.) к сообщению."""
+		if chatId is None:
+			raise ValueError("Сначала выберите чат")
+		if len(self.attachmentDrafts[chatId]) >= 10:
+			raise ValueError("К одному сообщению можно прикрепить до 10 вложений.")
+		pSource = Path(sPath).expanduser().resolve(strict=True)
+		if not pSource.is_file():
+			raise ValueError("Выберите файл.")
+		with pSource.open("rb") as stream:
+			if len(stream.read(1)) == 0:
+				raise ValueError("Файл пуст.")
+		# Видео отправляется как видео-сообщение (pymax Video), остальное — документ.
+		sKind = "video" if pSource.suffix.lower() in VIDEO_EXTENSIONS else "file"
+		attachment = COutgoingFile(pSource, pSource.name, kind=sKind)
+		self.attachmentDrafts[chatId].append(attachment)
+		self.set_status("Видео прикреплено. Enter: отправить · F6: ещё файл · Alt+X: убрать" if sKind == "video"
+			else "Файл прикреплён. Enter: отправить · F6: ещё файл · Alt+X: убрать")
+
 	async def attach_file(self):
 		if self.bAttaching:
 			return
+		sPath = self.filePath.text.strip()
+		# Валидация пути до вложения: сообщаем причину, попап не закрываем.
+		try:
+			pSource = Path(sPath).expanduser().resolve(strict=True)
+			if not pSource.is_file():
+				raise ValueError("Выберите файл.")
+			with pSource.open("rb") as stream:
+				data = stream.read(64)
+		except (ValueError, OSError):
+			self.flash(f"Файл не найден: {sPath}")
+			return
+		if not data:
+			self.flash("Файл пуст")
+			return
 		self.bAttaching = True
 		try:
-			self.stage_image(self.chatId, sPath=self.filePath.text.strip())
+			# Изображение прикрепляется как фото, любой другой файл — как вложение-файл.
+			if image_format(data[:32]) in ("png", "jpeg", "gif", "bmp", "webp"):
+				self.stage_image(self.chatId, sPath=sPath)
+			else:
+				self.stage_file(self.chatId, sPath)
 			self.filePath.text = ""
 			self.close_file_picker()
 		finally:
@@ -2005,6 +2743,9 @@ class CTerminal:
 		if self.bHelpPickerOpen:
 			self.close_help()
 			return
+		self.nHelpScroll = 0
+		self.helpWindow.vertical_scroll = 0
+		self.helpWindow.vertical_scroll_2 = 0
 		self.bHelpPickerOpen = True
 		self.pickerPreviousWindow = self.app.layout.current_window
 		self.app.layout.focus(self.helpControl)
@@ -2017,6 +2758,24 @@ class CTerminal:
 		else:
 			self.focus_composer()
 		self.pickerPreviousWindow = None
+		self.app.invalidate()
+
+	def help_picker_content_height(self):
+		"""Число строк содержимого справки (без рамок/заголовка/подсказки)."""
+		nTotal = len(HELP_ROWS)
+		nViewport = getattr(self.helpWindow, "render_info", None)
+		nVisible = (nViewport.window_height if nViewport is not None else HELP_PICKER_MAX_HEIGHT) - 3
+		return max(1, min(nTotal, nVisible))
+
+	def scroll_help(self, nDelta):
+		"""Прокрутка списка справки в пределах содержимого (↑↓/PgUp/PgDn)."""
+		nTotal = len(HELP_ROWS)
+		nViewport = getattr(self.helpWindow, "render_info", None)
+		nVisible = (nViewport.window_height if nViewport is not None else HELP_PICKER_MAX_HEIGHT) - 3
+		nMax = max(0, nTotal - nVisible)
+		self.nHelpScroll = max(0, min(nMax, self.nHelpScroll + nDelta))
+		self.helpWindow.vertical_scroll = self.nHelpScroll
+		self.helpWindow.vertical_scroll_2 = 0
 		self.app.invalidate()
 
 	def toggle_help(self):
@@ -2067,14 +2826,14 @@ class CTerminal:
 		return fragments
 
 	def load_theme_config(self):
-		"""Тема, режим и reduce_motion из theme.conf; по умолчанию — opencode dark, анимации включены.
+		"""Тема, режим, reduce_motion и лейаут (F3) из theme.conf.
 
 		Несуществующий или повреждённый файл, неизвестная тема или режим
 		не считаются ошибкой: используется значение по умолчанию.
 		"""
-		sName, sMode, bReduce = DEFAULT_THEME, "dark", False
+		sName, sMode, bReduce, nLayout = DEFAULT_THEME, "dark", os.environ.get("MAX_TERM_REDUCE_MOTION") == "1", 0
 		if not self.sStateDir:
-			return sName, sMode, bReduce
+			return sName, sMode, bReduce, nLayout
 		try:
 			aValues = {}
 			for sLine in (Path(self.sStateDir) / THEME_CONFIG_NAME).read_text(encoding="utf-8").splitlines():
@@ -2082,24 +2841,28 @@ class CTerminal:
 					sKey, sValue = sLine.split("=", 1)
 					aValues[sKey.strip()] = sValue.strip()
 		except OSError:
-			return sName, sMode, bReduce
+			return sName, sMode, bReduce, nLayout
 		if aValues.get("theme") in self.themeNames:
 			sName = aValues["theme"]
 		if aValues.get("mode") in THEME_MODES:
 			sMode = aValues["mode"]
 		if aValues.get("reduce_motion") in ("1", "true", "yes"):
 			bReduce = True
-		return sName, sMode, bReduce
+		try:
+			nLayout = min(max(0, int(aValues["layout"])), 2)
+		except (KeyError, ValueError):
+			pass
+		return sName, sMode, bReduce, nLayout
 
 	def save_theme_config(self):
-		"""Записать текущую тему, режим и reduce_motion в theme.conf каталога состояний."""
+		"""Записать текущую тему, режим, reduce_motion и лейаут в theme.conf."""
 		if not self.sStateDir:
 			return
 		oPath = Path(self.sStateDir) / THEME_CONFIG_NAME
 		oTemp = oPath.with_name(oPath.name + ".tmp")
 		try:
 			oPath.parent.mkdir(parents=True, exist_ok=True)
-			oTemp.write_text(f"theme={self.sTheme}\nmode={self.sThemeMode}\nreduce_motion={'1' if self.bReduceMotion else '0'}\n", encoding="utf-8")
+			oTemp.write_text(f"theme={self.sTheme}\nmode={self.sThemeMode}\nreduce_motion={'1' if self.bReduceMotion else '0'}\nlayout={self.nLayoutMode}\n", encoding="utf-8")
 			os.chmod(oTemp, 0o600)
 			os.replace(oTemp, oPath)
 		except OSError:
@@ -2488,6 +3251,37 @@ class CTerminal:
 		pSaved = await viewer.download_file(sUrl, file.name)
 		self.set_status(f"Файл сохранён: {pSaved}")
 
+	async def save_current_attachment(self):
+		"""Сохранить копию выбранного вложения пикера (Ctrl+S) в папку загрузок."""
+		if not self.imageChoices or not (0 <= self.nImageIndex < len(self.imageChoices)):
+			return
+		item = self.imageChoices[self.nImageIndex].attachment
+		viewer = self._image_viewer()
+		# Уже скачанный локальный файл (например, изображение с локальным путём)
+		# копируем напрямую, без повторного сетевого скачивания.
+		if getattr(item, "localPath", ""):
+			pSource = Path(item.localPath)
+			import shutil
+			pDest = await viewer.download_file("", pSource.name)
+			shutil.copyfile(pSource, pDest)
+			self.set_status(f"Сохранено: {pDest}")
+			return
+		if item.kind == "video":
+			self.set_status("Получаю ссылку на видео…")
+			sUrl = await self.backend.video_url(item)
+		elif item.kind == "file":
+			self.set_status("Получаю ссылку на файл…")
+			sUrl = await self.backend.file_url(item)
+			pSaved = await viewer.download_file(sUrl, item.name)
+			self.set_status(f"Сохранено: {pSaved}")
+			return
+		else:
+			sUrl = item.url
+		sName = Path(urlsplit(sUrl).path).name or "вложение"
+		self.set_status("Скачиваю копию…")
+		pSaved = await viewer.download_file(sUrl, sName)
+		self.set_status(f"Сохранено: {pSaved}")
+
 	def spawn(self, coroutine):
 		async def guarded():
 			try:
@@ -2498,9 +3292,11 @@ class CTerminal:
 				self.set_status(f"Ошибка: {single_line(error)}{sLog}")
 		return self.app.create_background_task(guarded())
 
-	def show_error(self):
+	def show_error(self, sText=""):
 		if self.errorTimer:
 			self.errorTimer.cancel()
+		if sText:
+			self.sErrorText = sText
 		self.bErrorVisible = True
 		self.errorTimer = asyncio.get_running_loop().call_later(ERROR_INDICATOR_SECONDS, self.hide_error)
 		self.app.invalidate()
@@ -2509,6 +3305,7 @@ class CTerminal:
 		if self.errorTimer:
 			self.errorTimer.cancel()
 		self.bErrorVisible = False
+		self.sErrorText = ""
 		self.errorTimer = None
 		self.app.invalidate()
 
@@ -2516,7 +3313,7 @@ class CTerminal:
 		while True:
 			current = get_error_revision()
 			if current != revision and current is not None:
-				self.show_error()
+				self.show_error(get_error_text())
 			revision = current
 			await asyncio.sleep(ERROR_POLL_SECONDS)
 
@@ -2547,6 +3344,33 @@ class CTerminal:
 		self.sStatus = sText
 		self.app.invalidate()
 
+	def flash(self, sText):
+		"""Показывает транзиентное сообщение статуса на STATUS_FLASH_SECONDS секунд.
+
+		Выше приоритетом основного статуса (пока активно), затем авто-гасится.
+		Вне asyncio-контекста (нет запущенного loop-а) ведёт себя как set_status.
+		"""
+		try:
+			loop = asyncio.get_running_loop()
+		except RuntimeError:
+			loop = None
+		if loop is None:
+			self.sTransient = ""
+			self.set_status(sText)
+			return
+		if self.transientTimer:
+			self.transientTimer.cancel()
+		self.sTransient = sText
+		self.transientTimer = loop.call_later(STATUS_FLASH_SECONDS, self.hide_transient)
+		self.app.invalidate()
+
+	def hide_transient(self):
+		if self.transientTimer:
+			self.transientTimer.cancel()
+			self.transientTimer = None
+		self.sTransient = ""
+		self.app.invalidate()
+
 	def remember(self, chatId, messages):
 		for message in messages:
 			self.messages[chatId][message.id] = message
@@ -2574,7 +3398,8 @@ class CTerminal:
 			bThumbnails=bool(self.thumbnails),
 			bLoading=self.chatId in self.loading,
 			nThumbnailWidth=self.nThumbnailWidth,
-			reactionSelector=self.reactionSelector)
+			reactionSelector=self.reactionSelector,
+			sSearch=sSearch.lower() if sSearch else "")
 		self.imageRanges = layout.imageRanges
 		self.thumbnailRanges = layout.thumbnailRanges
 		self.thumbnailRows = layout.thumbnailRows
@@ -2587,6 +3412,7 @@ class CTerminal:
 		self.replyLineRanges = layout.replyLineRanges
 		self.replyButtonRanges = layout.replyButtonRanges
 		self.pinnedRanges = layout.pinnedRanges
+		self.searchRanges = layout.searchRanges
 		sText = layout.text
 		nPosition = self.history.buffer.cursor_position
 		bAtEnd = nPosition == len(self.history.text)
@@ -2699,6 +3525,20 @@ class CTerminal:
 		self.set_status("Режим «меньше движения» включён (мигание окна отключено)" if self.bReduceMotion
 			else "Режим «меньше движения» выключен (мигание окна включено)")
 
+	async def system_notify(self, sTitle, sBody):
+		"""Десктоп-уведомление через notify-send (в фоне, не блокирует UI)."""
+		if not shutil.which("notify-send"):
+			return
+		try:
+			proc = await asyncio.create_subprocess_exec(
+				"notify-send", "--app-name", "max-term", sTitle, sBody,
+				stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+				stderr=asyncio.subprocess.DEVNULL)
+			await asyncio.wait_for(proc.wait(), 5)
+		except (asyncio.TimeoutError, OSError):
+			# Нехватка notify-send/демона не должна ломать приём сообщений.
+			pass
+
 	async def flash_window(self):
 		# Версия-счётчик запуска: при каждом старте мигания увеличиваем и запоминаем
 		# свой номер. Устаревшие задачи (отменённые/перезапущенные) в finally не пишут
@@ -2737,6 +3577,12 @@ class CTerminal:
 		bNew = (message.chatId, message.id) not in self.seenMessages and message.id not in self.messages.get(message.chatId, {})
 		if bNew and message.sender != "Вы" and self.bFocusReporting and not self.bWindowFocused and self.app.is_running and self.notificationTask is None:
 			self.notificationTask = self.app.create_background_task(self.flash_window())
+			# Системный уведомитель: короткая строка о входящем сообщении.
+			chat = self.chats.get(message.chatId)
+			sChat = single_line(chat.title if chat else f"Чат {message.chatId}")
+			sTitle = f"max-term · {sChat}"
+			sBody = single_line(f"{message.sender}: {(message.text or '').strip()}")[:120] or "Новое сообщение"
+			self.app.create_background_task(self.system_notify(sTitle, sBody))
 		self.remember(message.chatId, [message])
 		self.chats.setdefault(message.chatId, CChat(message.chatId, f"Чат {message.chatId}"))
 		if bNew and message.sender != "Вы":
@@ -2796,6 +3642,14 @@ class CTerminal:
 			self.editChatId = None
 			self.editMessageId = None
 			self.editClearedDraft = ""
+			# Режим отложенной отправки тоже привязан к чату — сбрасываем при переключении.
+			self.bScheduleMode = False
+			self.scheduleDraftText = ""
+			# Режим вступления по ссылке и пикер участников — тоже привязаны к превью-состоянию.
+			if self.bJoinGroup:
+				self.cancel_join_group()
+			if self.bRemovePickerOpen:
+				self.close_remove_picker()
 			if self.chatId is not None:
 				self.drafts[self.chatId] = self.composer.text
 			self.chatId = chatId
@@ -2832,6 +3686,12 @@ class CTerminal:
 		event.app.layout.focus(self.composer)
 		if self.bEditing:
 			self.spawn(self.edit_current_message())
+		elif self.bCreateGroup:
+			self.spawn(self.commit_create_group())
+		elif self.bJoinGroup:
+			self.spawn(self.commit_join_group())
+		elif self.bScheduleMode:
+			self.spawn(self.commit_schedule())
 		else:
 			self.spawn(self.send_message())
 
@@ -2929,6 +3789,10 @@ class CTerminal:
 			if self.errorTimer:
 				self.errorTimer.cancel()
 			self.hide_error()
+			if self.transientTimer:
+				self.transientTimer.cancel()
+				self.transientTimer = None
+			self.sTransient = ""
 			self.stop_notification()
 			if self.bKittyMapping:
 				self.bKittyMapping = False

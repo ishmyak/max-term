@@ -8,6 +8,7 @@ from pymax.protocol.tcp import TcpProtocol
 from pymax.connection.pending import PendingRequests
 from pymax.connection.readers import WSReader
 from pymax.transport.websocket import WebSocketTransport
+from pymax.types.domain.attachments.keyboards.inline import InlineKeyboardAttachment
 from pymax.types.events import ReactionUpdateEvent
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
@@ -16,7 +17,9 @@ from websockets.exceptions import WebSocketException
 class CMaxProtocol(TcpProtocol):
 	def decode(self, raw):
 		frame = super().decode(raw)
+		# Нормализация выполняется на сыром payload ДО валидации PyMax.
 		self.normalize_stickers(frame.payload)
+		self.drop_incompatible_keyboards(frame.payload)
 		return frame
 
 	@classmethod
@@ -33,6 +36,31 @@ class CMaxProtocol(TcpProtocol):
 		elif isinstance(value, list):
 			for item in value:
 				cls.normalize_stickers(item)
+
+	@classmethod
+	def drop_incompatible_keyboards(cls, value):
+		"""Сохранить сообщение, если PyMax не может разобрать его клавиатуру."""
+		if isinstance(value, dict):
+			attachments = value.get("attaches")
+			if isinstance(attachments, list):
+				kept = []
+				for attachment in attachments:
+					if isinstance(attachment, dict) and attachment.get("_type") == "INLINE_KEYBOARD":
+						try:
+							InlineKeyboardAttachment.model_validate(attachment)
+						except ValidationError as error:
+							logging.getLogger(__name__).debug(
+								"Пропущена несовместимая INLINE_KEYBOARD: ошибок валидации %d",
+								error.error_count())
+							continue
+					kept.append(attachment)
+				if len(kept) != len(attachments):
+					value["attaches"] = kept
+			for item in value.values():
+				cls.drop_incompatible_keyboards(item)
+		elif isinstance(value, list):
+			for item in value:
+				cls.drop_incompatible_keyboards(item)
 
 
 class CPhoneClient(Client):

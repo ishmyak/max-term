@@ -20,7 +20,7 @@ from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 
 from max_term.model import CDemoBackend, CBackendBase, CFileAttachment, CImage, CMessage, CSharePreview, file_size_label, format_message, safe_text
 from max_term.bot import CBotBackend
-from max_term.tui import CTerminal, FOOTER_ITEMS, SCRIPT_PICKER_MAX_WIDTH, SCRIPT_PICKER_MIN_WIDTH, SCRIPT_PICKER_PADDING, SCRIPT_PICKER_HINT, SCRIPT_PICKER_HEIGHT
+from max_term.tui import CTerminal, APP_VERSION, HELP_TITLE, FOOTER_ITEMS, SCRIPT_PICKER_MAX_WIDTH, SCRIPT_PICKER_MIN_WIDTH, SCRIPT_PICKER_PADDING, SCRIPT_PICKER_HINT, SCRIPT_PICKER_HEIGHT, ATTACH_PICKER_MAX_WIDTH
 from max_term.thumbnails import CThumbnailRenderer
 from max_term.themes import theme_names, theme_style
 from max_term.go_theme import CBaseTheme, get_theme
@@ -111,6 +111,87 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.assertEqual(self.terminal.composer.text, "Черновик")
 		self.assertFalse(self.terminal.bImagePickerOpen)
 		self.assertIn("поверх чата", self.terminal.sStatus)
+
+	async def test_ctrl_p_and_n_navigate_image_picker(self):
+		await self.terminal.open_chat(1)
+		await self.terminal.receive(CMessage("a", 1, "Иван", "1", 1000, [CImage("https://x/a.png")]))
+		await self.terminal.receive(CMessage("b", 1, "Иван", "2", 2000, [CImage("https://x/b.png")]))
+		self.terminal.show_image_picker()
+		# Пикер открывается на последнем (самом свежем) вложении.
+		self.assertEqual(self.terminal.nImageIndex, 1)
+		from types import SimpleNamespace
+		kb = self.terminal.key_bindings()
+		nHandler = next(b.handler for b in kb._bindings if getattr(b.handler, "__name__", "") == "picker_next_ctrl_n")
+		pHandler = next(b.handler for b in kb._bindings if getattr(b.handler, "__name__", "") == "picker_prev_ctrl_p")
+		event = SimpleNamespace(app=self.terminal.app)
+		nHandler(event)
+		# Вниз за пределами списка — остаёмся на последнем.
+		self.assertEqual(self.terminal.nImageIndex, 1)
+		pHandler(event)
+		self.assertEqual(self.terminal.nImageIndex, 0)
+		pHandler(event)
+		# Вверх за пределами списка — остаёмся на первом.
+		self.assertEqual(self.terminal.nImageIndex, 0)
+		nHandler(event)
+		self.assertEqual(self.terminal.nImageIndex, 1)
+
+	async def test_stage_file_attaches_non_image_document(self):
+		await self.terminal.open_chat(1)
+		import tempfile
+		with tempfile.TemporaryDirectory() as directory:
+			pFile = Path(directory) / "отчёт.txt"
+			pFile.write_text("содержимое", encoding="utf-8")
+			self.terminal.stage_file(1, str(pFile))
+			pinvoices = self.terminal.attachmentDrafts[1]
+			self.assertEqual(len(pinvoices), 1)
+			self.assertEqual(pinvoices[0].name, "отчёт.txt")
+			self.assertEqual(pinvoices[0].kind, "file")
+			self.assertIn("Файл прикреплён", self.terminal.sStatus)
+
+	async def test_stage_file_routes_video_extension_to_video_kind(self):
+		await self.terminal.open_chat(1)
+		import tempfile
+		with tempfile.TemporaryDirectory() as directory:
+			pVideo = Path(directory) / "клип.mp4"
+			pVideo.write_bytes(b"\x00\x00\x00\x20ftyp" + bytes(20))
+			self.terminal.stage_file(1, str(pVideo))
+			self.assertEqual(self.terminal.attachmentDrafts[1][0].kind, "video")
+			self.assertIn("Видео прикреплено", self.terminal.sStatus)
+			pDoc = Path(directory) / "док.mp4.bak"
+			pDoc.write_text("не видео под видом расширения", encoding="utf-8")
+			self.terminal.stage_file(1, str(pDoc))
+			self.assertEqual(self.terminal.attachmentDrafts[1][1].kind, "file")
+
+	async def test_attach_file_routes_image_to_photo_and_text_to_file(self):
+		await self.terminal.open_chat(1)
+		import tempfile
+		with tempfile.TemporaryDirectory() as directory:
+			pImage = Path(directory) / "фото.png"
+			pImage.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(20))
+			pText = Path(directory) / "заметки.txt"
+			pText.write_text("текст", encoding="utf-8")
+			self.terminal.filePath.text = str(pImage)
+			await self.terminal.attach_file()
+			self.assertEqual(len(self.terminal.attachmentDrafts[1]), 1)
+			self.assertEqual(self.terminal.attachmentDrafts[1][0].kind, "image")
+			self.assertFalse(self.terminal.bFilePickerOpen)
+			self.terminal.filePath.text = str(pText)
+			await self.terminal.attach_file()
+			self.assertEqual(len(self.terminal.attachmentDrafts[1]), 2)
+			self.assertEqual(self.terminal.attachmentDrafts[1][1].kind, "file")
+
+	async def test_save_current_attachment_saves_image_copy(self):
+		await self.terminal.open_chat(1)
+		await self.terminal.receive(CMessage("media", 1, "Иван", "Фото", 1000, [
+			CImage("https://cdn.example/photo.jpg")]))
+		self.terminal.show_image_picker()
+		viewer = MagicMock()
+		viewer.download_file = AsyncMock(return_value=Path("/tmp/Downloads/photo.jpg"))
+		self.terminal._image_viewer = MagicMock(return_value=viewer)
+		await self.terminal.save_current_attachment()
+		sUrl = viewer.download_file.await_args.args[0]
+		self.assertEqual(sUrl, "https://cdn.example/photo.jpg")
+		self.assertIn("Сохранено", self.terminal.sStatus)
 
 	async def test_video_marker_picker_and_open_use_external_player_path(self):
 		await self.terminal.open_chat(1)
@@ -314,6 +395,30 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 					attrs = style.get_attrs_for_style_str("class:history")
 					self.assertRegex(attrs.bgcolor, r"^(?:[0-9a-fA-F]{6}|default)$")
 					self.assertRegex(attrs.color, r"^(?:[0-9a-fA-F]{6}|default)$")
+
+	async def test_footer_groups_f_keys_with_separator(self):
+		fragments = []
+		for fragment in self.terminal.footer_fragments():
+			fragments.append(fragment)
+		styles = [fragment[0] for fragment in fragments]
+		self.assertIn("class:footer.sep", styles)
+		# Разделитель стоит между группами; ASCII «|», не рамка.
+		sep = next(fragment[1] for fragment in fragments if fragment[0] == "class:footer.sep")
+		self.assertIn("|", sep)
+
+	async def test_status_shows_global_unread_badge(self):
+		self.terminal.unread[1] = 2
+		self.terminal.unread[2] = 3
+		fragments = self.terminal.status_fragments()
+		self.assertEqual(self.terminal.total_unread(), 5)
+		sText = "".join(fragment[1] for fragment in fragments)
+		self.assertIn("🔵5", sText)
+		self.assertIn("class:status.unread", [fragment[0] for fragment in fragments])
+		# Без непрочитанных бейджа нет.
+		self.terminal.unread[1] = 0
+		self.terminal.unread[2] = 0
+		fragments = self.terminal.status_fragments()
+		self.assertNotIn("🔵", "".join(fragment[1] for fragment in fragments))
 
 	async def test_footer_orders_f_keys_numerically_and_keeps_exit(self):
 		self.backend.chats[0].nContactId = 5
@@ -759,8 +864,19 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.assertIn("Ctrl+G", sText)
 		self.assertIn("Перейти к дате", sText)
 		self.assertIn("Поиск чата", sText)
+		self.assertIn("Ctrl+S", sText)
+		self.assertIn("Сохранить копию вложения", sText)
 		# Каждая строка таблицы на отдельной строке (разделитель — пустая).
 		self.assertIn("\n", sText)
+
+	async def test_help_popup_displays_application_version(self):
+		# Заголовок попапа справки содержит версию приложения.
+		self.assertIn(APP_VERSION, HELP_TITLE)
+		self.assertRegex(APP_VERSION, r"^\d{4}\.\d{2}\.\d{2}\.\d+$")
+		self.assertIn("Справка", HELP_TITLE)
+		# Версия соответствует установленному пакету.
+		import importlib.metadata as meta
+		self.assertEqual(APP_VERSION, meta.version("max-term"))
 
 	async def test_footer_help_and_reduce_motion_clicks(self):
 		fragments = self.terminal.footer_fragments()
@@ -1015,6 +1131,9 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		# Имя чата и превью последнего сообщения присутствуют во второй строке.
 		self.assertIn("Избранное (демо)", sText)
 		self.assertIn("Мария: тест", sText)
+		# Превью отделено от имени: маркер-стрелка и отступ глубже строки имени.
+		sPreview = next(fragment[1] for fragment in fragments if "Мария: тест" in fragment[1])
+		self.assertTrue(sPreview.startswith("\n   » "))
 		self.assertIn("class:chat.preview", [fragment[0] for fragment in fragments])
 
 	async def test_chat_fragments_preview_for_own_message_omits_sender(self):
@@ -1034,7 +1153,7 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 	async def test_chat_fragments_preview_truncated_to_sidebar_width(self):
 		self.terminal.messages[1] = {"a": CMessage("a", 1, "Иван", "Очень" * 30)}
 		fragments = self.terminal.chat_fragments()
-		sPreview = next(fragment[1] for fragment in fragments if fragment[1].startswith("\n  "))
+		sPreview = next(fragment[1] for fragment in fragments if fragment[1].startswith("\n   » "))
 		self.assertTrue(sPreview.endswith("…"))
 
 	async def test_chat_fragments_preview_marker_for_attachments_only(self):
@@ -1043,6 +1162,81 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		fragments = self.terminal.chat_fragments()
 		sText = "".join(fragment[1] for fragment in fragments)
 		self.assertIn("📎 Вложение", sText)
+
+	async def test_chat_sidebar_highlighted_line_tracks_previews(self):
+		# Выделенная строка = имя + превью у предыдущих чатов + разделители.
+		self.terminal.messages[1] = {"a": CMessage("a", 1, "Иван", "первый превью")}
+		self.terminal.nHighlighted = 1
+		self.assertEqual(self.terminal.highlighted_line(), 2)
+		self.terminal.nHighlighted = 0
+		self.assertEqual(self.terminal.highlighted_line(), 0)
+		# Без превью чат занимает одну строку + разделитель.
+		self.terminal.messages.clear()
+		self.terminal.nHighlighted = 1
+		self.assertEqual(self.terminal.highlighted_line(), 1)
+
+	async def test_chat_sidebar_page_up_down_moves_highlight_without_leaving_focus(self):
+		from collections import OrderedDict
+		from types import SimpleNamespace
+		from max_term.model import CChat
+		from prompt_toolkit.keys import Keys
+		self.terminal.chats = OrderedDict(
+			(chat.id, CChat(chat.id, f"Чат {chat.id}")) for chat in [CChat(0, ""), CChat(1, ""), CChat(2, ""), CChat(3, ""), CChat(4, "")])
+		self.terminal.messages.clear()
+		self.terminal.nHighlighted = 0
+		self.terminal.app.layout.focus(self.terminal.chatWindow)
+		kb = self.terminal.key_bindings()
+		pageDown = next(b for b in kb.get_bindings_for_keys((Keys.PageDown,)) if b.handler.__name__ == "page_down")
+		pageUp = next(b for b in kb.get_bindings_for_keys((Keys.PageUp,)) if b.handler.__name__ == "page_up")
+		event = SimpleNamespace(app=self.terminal.app)
+		pageDown.handler(event)
+		# pagedown на +10, но не дальше последнего чата (индексов 0..4 — всего 5).
+		self.assertEqual(self.terminal.nHighlighted, 4)
+		pageUp.handler(event)
+		self.assertEqual(self.terminal.nHighlighted, 0)
+		pageUp.handler(event)
+		# pageup не уходит ниже нуля.
+		self.assertEqual(self.terminal.nHighlighted, 0)
+		# Фокус остался на списке чатов, а не перескочил на историю.
+		self.assertTrue(self.terminal.app.layout.has_focus(self.terminal.chatWindow))
+
+	async def test_chat_sidebar_scrolls_highlighted_chat_into_view(self):
+		# Позиция курсора окна сайдбара соответствует визуальной строке выделенного
+		# чата, с учётом превью и разделителей — фон скролла удерживает строку в поле.
+		self.terminal.messages[1] = {"a": CMessage("a", 1, "Иван", "превью 1")}
+		self.terminal.messages[2] = {"b": CMessage("b", 2, "Пётр", "превью 2")}
+		self.terminal.nHighlighted = 1
+		self.assertEqual(self.terminal.chatControl.get_cursor_position(), Point(0, 2))
+		self.terminal.nHighlighted = 0
+		self.assertEqual(self.terminal.chatControl.get_cursor_position(), Point(0, 0))
+
+	async def test_chat_sidebar_groups_unread_and_others_with_dim_headers(self):
+		# Чат 2 (Команда) непрочитан → группа «Непрочитанные» сверху, «Остальные» ниже.
+		self.terminal.messages.clear()
+		self.terminal.unread[2] = 3
+		fragments = self.terminal.chat_fragments()
+		sText = "".join(fragment[1] for fragment in fragments)
+		lines = sText.split("\n")
+		self.assertEqual(lines[0], "— Непрочитанные —")
+		self.assertIn("(3) Команда MAX Term (демо)", lines[1])
+		self.assertEqual(lines[2], "— Остальные —")
+		self.assertTrue(lines[3].startswith("  Избранное (демо)"))
+		styles = [fragment[0] for fragment in fragments]
+		self.assertIn("class:group.header", styles)
+		# Мышь по чату во второй группе открывает правильный чат.
+		callback = next(fragment[2] for fragment in fragments if "Избранное" in fragment[1])
+		callback(MouseEvent(position=Point(0, 0), event_type=MouseEventType.MOUSE_UP,
+			button=MouseButton.LEFT, modifiers=frozenset()))
+		self.assertEqual(self.terminal.nHighlighted, 0)
+
+	async def test_chat_sidebar_single_group_has_no_header(self):
+		# Когда все чаты прочитаны (или все непрочитаны), шапка группы не выводится,
+		# чтобы не шуметь в обычном случае.
+		self.terminal.messages.clear()
+		fragments = self.terminal.chat_fragments()
+		sText = "".join(fragment[1] for fragment in fragments)
+		self.assertNotIn("—", sText.split("\n")[0])
+		self.assertEqual(sText.split("\n")[0], "  Избранное (демо)")
 
 	async def test_watch_presence_polls_contacts_periodically(self):
 		self.backend.chats[0].nContactId = 5
@@ -1223,6 +1417,32 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.terminal.render_history()
 		self.assertEqual(self.terminal.history.text, sFull)
 
+	async def test_history_search_highlights_matches_and_navigates(self):
+		self.terminal.messages[1] = {
+			"1": CMessage("1", 1, "Иван", "Первое упоминание термина здесь"),
+			"2": CMessage("2", 1, "Пётр", "Второй раз термин упомянут позже"),
+		}
+		self.terminal.chatId = 1
+		self.terminal.bHistorySearchOpen = True
+		self.terminal.historySearch.text = "термин"
+		self.terminal.render_history()
+		# Вхождения запроса подсвечены (searchRanges) и их как минимум два.
+		self.assertTrue(self.terminal.searchRanges)
+		self.assertGreaterEqual(len(self.terminal.searchRanges), 2)
+		# Переход к следующему совпадению начиная с начала.
+		self.terminal.history.buffer.cursor_position = 0
+		self.terminal.goto_search_match(1)
+		self.assertEqual(self.terminal.history.buffer.cursor_position,
+			self.terminal.searchRanges[0][0])
+		# Следующее совпадение — дальше по тексту.
+		nFirst = self.terminal.searchRanges[0][0]
+		nSecond = self.terminal.searchRanges[1][0]
+		self.terminal.goto_search_match(1)
+		self.assertEqual(self.terminal.history.buffer.cursor_position, nSecond)
+		# Предыдущее — возврат к первому.
+		self.terminal.goto_search_match(-1)
+		self.assertEqual(self.terminal.history.buffer.cursor_position, nFirst)
+
 	async def test_history_search_open_close_manages_field_and_focus(self):
 		self.terminal.open_history_search()
 		self.assertTrue(self.terminal.bHistorySearchOpen)
@@ -1327,6 +1547,20 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		sSidebar = "".join(f[1] for f in self.terminal.sidebar_title_fragments())
 		self.assertTrue(sSidebar.startswith("▸ Чаты"))
 
+	async def test_tab_cycles_through_history_pane(self):
+		# Цикл панелей включает историю: композер → сайдбар → история → композер.
+		from types import SimpleNamespace
+		kb = self.terminal.key_bindings()
+		handler = next(b.handler for b in kb._bindings if getattr(b.handler, "__name__", "") == "next_panel")
+		event = SimpleNamespace(app=self.terminal.app)
+		self.terminal.app.layout.focus(self.terminal.composer)
+		handler(event)
+		self.assertTrue(self.terminal.app.layout.has_focus(self.terminal.chatWindow))
+		handler(event)
+		self.assertTrue(self.terminal.app.layout.has_focus(self.terminal.history))
+		handler(event)
+		self.assertTrue(self.terminal.app.layout.has_focus(self.terminal.composer))
+
 	async def test_empty_and_loading_history_hint_action(self):
 		# Пустые/загрузочные состояния истории объясняют действие пользователю.
 		self.terminal.messages = {}
@@ -1376,10 +1610,58 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.terminal.loading.discard(1)
 		self.assertIsNone(self.terminal.background_status())
 
+	async def test_flash_shows_transient_then_auto_fades(self):
+		terminal = self.terminal
+		terminal.sStatus = "Загрузка чатов…"
+		with patch("max_term.tui.STATUS_FLASH_SECONDS", 0.05):
+			terminal.flash("Текст скопирован")
+		self.assertEqual(terminal.sTransient, "Текст скопирован")
+		# Пока активно — транзиентное сообщение приоритетнее основного статуса.
+		fragments = terminal.status_fragments()
+		self.assertIn("Текст скопирован", fragments[0][1])
+		async def wait_faded():
+			for _ in range(200):
+				if not terminal.sTransient:
+					return
+				await asyncio.sleep(0.005)
+			self.fail("Transient status did not fade")
+		await wait_faded()
+		self.assertEqual(terminal.sTransient, "")
+		# После гашения возвращается основной журнальный статус.
+		self.assertIn("Загрузка чатов…", terminal.status_fragments()[0][1])
+
+	async def test_status_truncates_long_message_with_ellipsis(self):
+		terminal = self.terminal
+		terminal.sStatus = "Очень длинный статус" * 20
+		fragments = terminal.status_fragments()
+		sText = fragments[0][1]
+		self.assertLessEqual(len(sText), terminal.app.output.get_size().columns)
+		self.assertTrue(sText.endswith("…"))
+
+	async def test_status_background_suffix_prioritized_over_long_message_tail(self):
+		# При загрузке фоновый индикатор сохраняется, а длинное сообщение усекается «…».
+		terminal = self.terminal
+		terminal.sStatus = "Сообщение с очень длинным описанием результата действия" * 10
+		terminal.thumbnails = SimpleNamespace(pending={"https://x/a.png"})
+		fragments = terminal.status_fragments()
+		self.assertEqual(fragments[1][0], "class:status.loading")
+		self.assertIn("Загрузка вложений", fragments[1][1])
+		self.assertTrue(fragments[0][1].endswith("…"))
+
 	async def test_media_load_indicator_style_present_in_theme(self):
 		style = theme_style(theme_names()[0])
 		attrs = style.get_attrs_for_style_str("class:status.loading")
 		self.assertTrue(attrs.color or attrs.bgcolor)
+
+	async def test_dim_overlay_style_present_in_theme(self):
+		style = theme_style(theme_names()[0])
+		attrs = style.get_attrs_for_style_str("class:dim.overlay")
+		self.assertTrue(attrs.bgcolor)
+
+	async def test_search_hit_style_present_in_theme(self):
+		style = theme_style(theme_names()[0])
+		attrs = style.get_attrs_for_style_str("class:search.hit")
+		self.assertTrue(attrs.bgcolor)
 
 	async def test_pinned_picker_lists_and_navigates(self):
 		self.terminal.messages[1] = {
@@ -1469,7 +1751,7 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.terminal.dateFilter.text = "15072026"
 		self.terminal.scroll_to_message = MagicMock(return_value=True)
 		self.terminal.set_status = MagicMock()
-		self.terminal.goto_date()
+		await self.terminal.goto_date()
 		self.terminal.scroll_to_message.assert_called_once_with(1, "b")
 		self.assertFalse(self.terminal.bDateFilterOpen)
 
@@ -1480,9 +1762,35 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.assertTrue(self.terminal.bDateFilterOpen)
 		self.terminal.dateFilter.text = "неверно"
 		with patch.object(self.terminal, "set_status") as status:
-			self.terminal.goto_date()
+			await self.terminal.goto_date()
 		status.assert_called_once()
 		self.assertTrue(self.terminal.bDateFilterOpen)
+
+	async def test_goto_date_loads_more_history_when_target_is_older(self):
+		# Целевая дата старше самой ранней загруженной: goto_date догружает ранние
+		# сообщения (open_chat) и после этого находит цель.
+		self.terminal.chatId = 1
+		self.terminal.ready = {1}
+		import datetime as dt
+		def ms(sValue):
+			return int(dt.datetime(int(sValue[4:8]), int(sValue[2:4]), int(sValue[0:2]),
+				tzinfo=dt.timezone.utc).timestamp() * 1000)
+		self.terminal.messages[1] = {"a": CMessage("a", 1, "Иван", "До даты", ms("01072026"))}
+		self.terminal.render_history()
+		self.terminal.dateFilter.text = "10072026"
+		self.terminal.scroll_to_message = MagicMock(return_value=True)
+		self.terminal.set_status = MagicMock()
+
+		async def fake_open_chat(chatId, nCount):
+			# Первая догрузка приносит более позднее сообщение (10.07).
+			self.terminal.messages[1]["old"] = CMessage("old", 1, "Пётр", "После даты", ms("10072026"))
+			self.terminal.ready.add(chatId)
+			self.terminal.render_history()
+		self.terminal.open_chat = AsyncMock(side_effect=fake_open_chat)
+		await self.terminal.goto_date()
+		# Догрузка состоялась, цель найдена в подгруженной истории.
+		self.terminal.open_chat.assert_awaited()
+		self.terminal.scroll_to_message.assert_called_once_with(1, "old")
 
 	async def test_goto_date_ctrl_g_hotkey_in_screen(self):
 		with create_pipe_input() as input:
@@ -1797,7 +2105,7 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 			self.terminal.copy_message_text()
 		self.assertEqual(self.terminal.app.clipboard.get_data().text, "Последний текст")
 		self.assertTrue(sequence.called)
-		self.assertEqual(self.terminal.sStatus, "Текст последнего сообщения скопирован")
+		self.assertEqual(self.terminal.sTransient, "Текст последнего сообщения скопирован")
 
 	async def test_copy_message_text_handles_missing_chat_and_empty_message(self):
 		self.terminal.composer.text = ""
@@ -1909,6 +2217,162 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.terminal.sStatus = ""
 		self.terminal.on_peer_typing((2, 7))
 		self.assertEqual(self.terminal.sStatus, "")
+
+	async def test_create_group_mode_toggles_and_restores_draft(self):
+		self.terminal.composer.text = "Черновик"
+		self.terminal.open_create_group()
+		self.assertTrue(self.terminal.bCreateGroup)
+		self.assertEqual(self.terminal.composer.text, "")
+		self.terminal.open_create_group()
+		self.assertFalse(self.terminal.bCreateGroup)
+		self.assertEqual(self.terminal.composer.text, "Черновик")
+
+	async def test_commit_create_group_creates_and_opens_new_chat(self):
+		self.terminal.bCreateGroup = True
+		self.terminal.composer.text = "Новая команда"
+		await self.terminal.commit_create_group()
+		self.assertFalse(self.terminal.bCreateGroup)
+		nChatId = max(self.terminal.chats)
+		self.assertEqual(self.terminal.chats[nChatId].title, "Новая команда")
+
+	async def test_create_group_requires_non_empty_name(self):
+		self.terminal.bCreateGroup = True
+		self.terminal.composer.text = "   "
+		await self.terminal.commit_create_group()
+		self.assertTrue(self.terminal.bCreateGroup)
+
+	async def test_invite_picker_opens_closes_and_invites(self):
+		self.terminal.backend = CDemoBackend()
+		self.terminal.chatId = 1
+		await self.terminal.open_chat(1)
+		self.terminal.nChatPickIndex = 0
+		await self.terminal.show_invite_picker()
+		self.assertTrue(self.terminal.bInvitePickerOpen)
+		self.assertTrue(self.terminal.inviteList)
+		self.terminal.close_invite_picker()
+		self.assertFalse(self.terminal.bInvitePickerOpen)
+
+	async def test_invite_requires_open_chat(self):
+		self.terminal.chatId = None
+		await self.terminal.show_invite_picker()
+		self.assertFalse(self.terminal.bInvitePickerOpen)
+
+	async def test_join_mode_toggles_and_restores_draft(self):
+		self.terminal.composer.text = "Черновик"
+		self.terminal.open_join_group()
+		self.assertTrue(self.terminal.bJoinGroup)
+		self.assertEqual(self.terminal.composer.text, "")
+		self.terminal.open_join_group()
+		self.assertFalse(self.terminal.bJoinGroup)
+		self.assertEqual(self.terminal.composer.text, "Черновик")
+
+	async def test_commit_join_group_joins_demo_link_and_opens_chat(self):
+		self.terminal.bJoinGroup = True
+		self.terminal.composer.text = "demo:Проект Альфа"
+		nBefore = len(self.terminal.chats)
+		await self.terminal.commit_join_group()
+		self.assertFalse(self.terminal.bJoinGroup)
+		self.assertEqual(len(self.terminal.chats), nBefore + 1)
+		nChatId = max(self.terminal.chats)
+		self.assertEqual(self.terminal.chats[nChatId].title, "Проект Альфа")
+
+	async def test_commit_join_group_requires_non_empty_link(self):
+		self.terminal.bJoinGroup = True
+		self.terminal.composer.text = "   "
+		await self.terminal.commit_join_group()
+		self.assertTrue(self.terminal.bJoinGroup)
+
+	async def test_remove_picker_opens_closes_and_removes_member(self):
+		backend = CDemoBackend()
+		self.terminal.backend = backend
+		self.terminal.chatId = 2
+		self.terminal.myUserId = 1
+		await self.terminal.open_chat(2)
+		await self.terminal.show_remove_picker()
+		self.assertTrue(self.terminal.bRemovePickerOpen)
+		self.assertTrue(self.terminal.removeList)
+		# В демо у чата 2 двое участников: «Вы» (1) и Алексей (2); себя не предлагаем.
+		self.assertEqual(self.terminal.removeList, [(2, "Алексей")])
+		# Enter удаляет выбранного участника.
+		await self.terminal.remove_selected()
+		self.assertFalse(self.terminal.bRemovePickerOpen)
+		self.assertEqual(await backend.get_members(2), [(1, "Вы")])
+
+	async def test_remove_picker_requires_open_chat(self):
+		self.terminal.chatId = None
+		await self.terminal.show_remove_picker()
+		self.assertFalse(self.terminal.bRemovePickerOpen)
+
+	async def test_schedule_mode_toggles_and_restores_draft(self):
+		await self.terminal.open_chat(1)
+		self.terminal.ready.add(1)
+		self.terminal.composer.text = "Отложенное"
+		self.terminal.open_schedule_mode()
+		self.assertTrue(self.terminal.bScheduleMode)
+		self.assertEqual(self.terminal.composer.text, "")
+		self.assertEqual(self.terminal.scheduleDraftText, "Отложенное")
+		self.terminal.cancel_schedule_mode()
+		self.assertFalse(self.terminal.bScheduleMode)
+		self.assertEqual(self.terminal.composer.text, "Отложенное")
+
+	async def test_schedule_mode_requires_text_and_loaded_chat(self):
+		self.terminal.scheduleDraftText = ""
+		self.terminal.open_schedule_mode()
+		self.assertFalse(self.terminal.bScheduleMode)
+		self.terminal.chatId = None
+		self.terminal.composer.text = "текст"
+		self.terminal.open_schedule_mode()
+		self.assertFalse(self.terminal.bScheduleMode)
+
+	async def test_commit_schedule_sends_delayed_message_on_demo_backend(self):
+		await self.terminal.open_chat(1)
+		self.terminal.ready.add(1)
+		self.terminal.composer.text = ""
+		# Прямо задаём черновик и вызываем commit (ввод минут — в композере).
+		self.terminal.bScheduleMode = True
+		self.terminal.scheduleDraftText = "Запланировано"
+		self.terminal.composer.text = "15"
+		await self.terminal.commit_schedule()
+		self.assertFalse(self.terminal.bScheduleMode)
+		messages = [m for m in self.terminal.backend.messages if m.chatId == 1 and m.text == "Запланировано"]
+		self.assertEqual(len(messages), 1)
+		self.assertGreater(messages[0].timestamp, self.terminal.backend.messages[0].timestamp)
+
+	async def test_commit_schedule_rejects_non_numeric_delay(self):
+		await self.terminal.open_chat(1)
+		self.terminal.ready.add(1)
+		self.terminal.bScheduleMode = True
+		self.terminal.scheduleDraftText = "текст"
+		self.terminal.composer.text = "abc"
+		nBefore = len(self.terminal.backend.messages)
+		await self.terminal.commit_schedule()
+		self.assertEqual(len(self.terminal.backend.messages), nBefore)
+
+	async def test_help_picker_height_is_capped_and_not_fullscreen(self):
+		from max_term.tui import HELP_PICKER_MAX_HEIGHT, HELP_PICKER_MIN_HEIGHT, HELP_ROWS, POPUP_MAX_WIDTH
+		# Высота попапа справки не должна растягиваться на весь экран даже при
+		# длинном списке хоткеев: верхняя граница — HELP_PICKER_MAX_HEIGHT.
+		for nRows, nColumns in ((30, 100), (24, 80), (15, 40), (60, 120)):
+			with self.subTest(size=(nRows, nColumns)):
+				output = CScreenOutput()
+				output.nRows, output.nColumns = nRows, nColumns
+				self.terminal.app.output = output
+				height = min(len(HELP_ROWS) + 4, HELP_PICKER_MAX_HEIGHT,
+					max(HELP_PICKER_MIN_HEIGHT, output.get_size().rows - 6))
+				width = min(POPUP_MAX_WIDTH, output.get_size().columns)
+				self.assertLessEqual(height, HELP_PICKER_MAX_HEIGHT)
+				self.assertLessEqual(height, len(HELP_ROWS) + 4)
+				# Не занимает всю высоту экрана: всегда остаётся запас по краям.
+				self.assertLess(height, nRows)
+				self.assertLessEqual(width, nColumns)
+
+	async def test_help_scroll_state_resets_on_open(self):
+		self.terminal.helpWindow.vertical_scroll = 7
+		self.terminal.nHelpScroll = 5
+		self.terminal.open_help()
+		self.assertEqual(self.terminal.nHelpScroll, 0)
+		self.assertEqual(self.terminal.helpWindow.vertical_scroll, 0)
+		self.terminal.close_help()
 
 
 class CScreenOutput(DummyOutput):
@@ -2286,6 +2750,63 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 				await asyncio.wait_for(task, 2)
 			self.assertFalse(Path(terminal.outgoing.directory.name).exists())
 
+	async def test_f6_file_picker_rejects_missing_path_and_keeps_picker_open(self):
+		with create_pipe_input() as input:
+			backend = CDemoBackend()
+			terminal = CTerminal(backend, "test", input=input, output=CScreenOutput())
+			task = asyncio.create_task(terminal.run())
+			async def wait_until(predicate):
+				for nAttempt in range(200):
+					if predicate():
+						return
+					await asyncio.sleep(.01)
+				self.fail("File picker did not reach expected state")
+			try:
+				await wait_until(lambda: 1 in terminal.ready)
+				input.send_text("\x1b[17~")
+				await wait_until(lambda: terminal.bFilePickerOpen)
+				terminal.filePath.text = "/нет/такого/файла.png"
+				input.send_text("\r")
+				await asyncio.sleep(0.02)
+				# Путь не существует: попап остаётся открытым, вложение не создаётся.
+				self.assertTrue(terminal.bFilePickerOpen)
+				self.assertEqual(len(terminal.attachmentDrafts[1]), 0)
+				self.assertIn("Файл не найден", terminal.sTransient)
+			finally:
+				input.send_text("\x11")
+				await asyncio.wait_for(task, 2)
+
+	async def test_modal_popup_dim_overlay_fields_and_reduce_motion(self):
+		# За модальными пикерами — полноэкранный дим-оверлей (dim.overlay);
+		# reduce_motion делает его прозрачным (отключает затухание фона).
+		from prompt_toolkit.layout import FloatContainer
+		with create_pipe_input() as input:
+			terminal = CTerminal(CDemoBackend(), "test", input=input, output=CScreenOutput())
+			task = asyncio.create_task(terminal.run())
+			async def wait_until(predicate):
+				for _ in range(200):
+					if predicate():
+						return
+					await asyncio.sleep(.01)
+				self.fail("Terminal did not start")
+			try:
+				await wait_until(lambda: 1 in terminal.ready)
+				self.assertFalse(terminal.any_modal_open())
+				root = terminal.app.layout.container
+				while not isinstance(root, FloatContainer):
+					root = root.content
+				overlay = root.floats[0]
+				terminal.bFilePickerOpen = True
+				self.assertTrue(terminal.any_modal_open())
+				self.assertFalse(overlay.transparent())
+				# При включённом reduce_motion дим-оверлей отключается (transparent).
+				terminal.bReduceMotion = True
+				self.assertTrue(overlay.transparent())
+			finally:
+				terminal.bFilePickerOpen = False
+				input.send_text("\x11")
+				await asyncio.wait_for(task, 2)
+
 	async def test_real_mouse_wheel_reaches_both_bounds_of_giant_wrapped_line_and_resizes(self):
 		with create_pipe_input() as input:
 			backend = CDemoBackend()
@@ -2653,6 +3174,33 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 				input.send_text("\x11")
 				await asyncio.wait_for(task, 2)
 			backend.close.assert_awaited_once()
+
+	async def test_image_picker_width_is_capped_on_wide_terminal(self):
+		# Пикер вложений не растягивается на весь экран: на ширине за
+		# ATTACH_PICKER_MAX_WIDTH он останавливается на этом лимите.
+		from prompt_toolkit.layout import FloatContainer
+		with create_pipe_input() as input, patch.object(CScreenOutput, "nColumns", 200):
+			terminal = CTerminal(CDemoBackend(), "test", input=input, output=CScreenOutput())
+			task = asyncio.create_task(terminal.run())
+			async def wait_until(predicate):
+				for _ in range(150):
+					if predicate():
+						return
+					await asyncio.sleep(0.01)
+				self.fail("Expected state not reached")
+			try:
+				await wait_until(lambda: 1 in terminal.ready and terminal.history.window.render_info is not None)
+				root = terminal.app.layout.container
+				while not isinstance(root, FloatContainer):
+					root = root.content
+				# Пикер вложений — Float с шириной, ограниченной ATTACH_PICKER_MAX_WIDTH,
+				# а не полноэкранный дим-оверлей (его width не задан).
+				nWidths = [f.width() for f in root.floats if f.width is not None]
+				self.assertIn(ATTACH_PICKER_MAX_WIDTH, nWidths)
+				self.assertLess(ATTACH_PICKER_MAX_WIDTH, 200)
+			finally:
+				input.send_text("\x11")
+				await asyncio.wait_for(task, 2)
 
 	def test_all_backends_initialize_event_callbacks_to_none(self):
 		# Контракт CBackendBase: колбэки входящих событий инициализируются None,

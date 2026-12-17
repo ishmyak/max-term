@@ -167,9 +167,11 @@ class CBotBackend(CBackendBase):
 				del self.uploadTokens[sOldest]
 		return sToken
 
-	async def send(self, chatId, sText, attachments=(), replyTo=None):
+	async def send(self, chatId, sText, attachments=(), replyTo=None, sendAt=None):
 		if replyTo is not None:
 			raise NotImplementedError("Ответы доступны в режиме личного аккаунта и деморежиме.")
+		if sendAt is not None:
+			raise NotImplementedError("Отложенная отправка доступна в режиме личного аккаунта.")
 		if len(sText) > 4000:
 			raise ValueError("Bot API допускает не более 4000 символов.")
 		body = {"text": sText}
@@ -192,6 +194,24 @@ class CBotBackend(CBackendBase):
 
 	async def edit_message(self, chatId, messageId, sText):
 		raise NotImplementedError("Редактирование сообщений недоступно для бота.")
+
+	async def create_group(self, sName, participantIds=()):
+		raise NotImplementedError("Создание групп недоступно для бота.")
+
+	async def invite_users(self, chatId, userIds):
+		raise NotImplementedError("Приглашение участников недоступно для бота.")
+
+	async def remove_users(self, chatId, userIds):
+		raise NotImplementedError("Удаление участников недоступно для бота.")
+
+	async def join_group(self, sLink):
+		raise NotImplementedError("Вступление по ссылке недоступно для бота.")
+
+	async def join_channel(self, sLink):
+		raise NotImplementedError("Вступление по ссылке недоступно для бота.")
+
+	async def get_members(self, chatId):
+		return []
 
 	async def close(self):
 		if self.pollTask:
