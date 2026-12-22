@@ -371,7 +371,7 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 
 	async def test_open_link_rejects_non_web_and_opens_valid_url(self):
 		from unittest.mock import patch
-		with patch("max_term.tui.webbrowser.open", return_value=True) as open_browser:
+		with patch("max_term.tui_history.webbrowser.open", return_value=True) as open_browser:
 			await self.terminal.open_link("javascript:alert(1)")
 			open_browser.assert_not_called()
 			await self.terminal.open_link("file:///etc/passwd")
@@ -624,14 +624,29 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.assertLess(nSingle, SCRIPT_PICKER_MAX_WIDTH)
 
 	async def test_script_picker_reports_missing_dir_and_empty_dir(self):
-		with tempfile.TemporaryDirectory() as sTmp, patch("max_term.tui.SCRIPTS_DIR", Path(sTmp) / "scripts"):
-			self.terminal.show_script_picker()
-			self.assertFalse(self.terminal.bScriptPickerOpen)
-			self.assertIn("не найден", self.terminal.sStatus)
+		with tempfile.TemporaryDirectory() as sTmp:
+			with patch("max_term.tui.SCRIPTS_DIR", Path(sTmp) / "scripts"), patch.dict(os.environ, {"XDG_CONFIG_HOME": sTmp}):
+				self.terminal.show_script_picker()
+				self.assertFalse(self.terminal.bScriptPickerOpen)
+				self.assertIn(str(Path(sTmp) / "max-term" / "scripts"), self.terminal.sStatus)
 		with tempfile.TemporaryDirectory() as sTmp, patch("max_term.tui.SCRIPTS_DIR", Path(sTmp)):
 			self.terminal.show_script_picker()
 			self.assertFalse(self.terminal.bScriptPickerOpen)
 			self.assertIn("нет .sh скриптов", self.terminal.sStatus)
+
+	async def test_script_picker_runs_user_script_without_source_directory(self):
+		await self.terminal.open_chat(1)
+		with tempfile.TemporaryDirectory() as sTmp:
+			pScripts = Path(sTmp) / "max-term" / "scripts"
+			pScripts.mkdir(parents=True)
+			pScript = pScripts / "hello.sh"
+			pScript.write_text("#!/bin/sh\necho 'Привет'\n")
+			pScript.chmod(0o755)
+			with patch("max_term.tui.SCRIPTS_DIR", Path(sTmp) / "missing"), patch.dict(os.environ, {"XDG_CONFIG_HOME": sTmp}):
+				self.terminal.show_script_picker()
+				self.assertEqual(self.terminal.scriptNames, ["hello"])
+				await self.terminal.run_script("hello")
+				self.assertEqual(self.terminal.composer.text, "Привет")
 
 	async def test_run_script_inserts_output_into_composer(self):
 		await self.terminal.open_chat(1)
@@ -1271,9 +1286,9 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		# задачу навсегда: исключение логируется, а цикл продолжает опрос.
 		self.backend.chats[0].nContactId = 5
 		self.terminal.app.invalidate = MagicMock()
-		# Константа интервала в модуле tui: сокращаем до 0.05, чтобы пройти
+		# Сокращаем интервал до 0.05, чтобы пройти
 		# несколько проходов цикла за короткое время.
-		with patch("max_term.tui.PRESENCE_POLL_SECONDS", 0.05), \
+		with patch("max_term.tui_tasks.PRESENCE_POLL_SECONDS", 0.05), \
 				patch.object(self.terminal.backend, "refresh_presence",
 					new=AsyncMock(side_effect=RuntimeError("сбой сети"))) as refresh:
 			task = asyncio.create_task(self.terminal.watch_presence())
@@ -2241,6 +2256,36 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		await self.terminal.commit_create_group()
 		self.assertTrue(self.terminal.bCreateGroup)
 
+	async def test_group_modes_save_original_draft_on_switch_and_block_other_modes(self):
+		for open_mode in (self.terminal.open_create_group, self.terminal.open_join_group):
+			with self.subTest(mode=open_mode.__name__):
+				await self.terminal.open_chat(1)
+				self.terminal.composer.text = "Черновик"
+				open_mode()
+				self.terminal.composer.text = "Ввод команды"
+				self.terminal.open_schedule_mode()
+				self.assertFalse(self.terminal.bScheduleMode)
+				self.assertEqual(self.terminal.composer.text, "Ввод команды")
+				await self.terminal.open_chat(2)
+				self.assertFalse(self.terminal.bCreateGroup or self.terminal.bJoinGroup)
+				await self.terminal.open_chat(1)
+				self.assertEqual(self.terminal.composer.text, "Черновик")
+
+	async def test_group_modes_keep_draft_after_bot_rejection(self):
+		await self.terminal.open_chat(1)
+		self.terminal.backend = CBotBackend("test")
+		for open_mode, commit in (
+			(self.terminal.open_create_group, self.terminal.commit_create_group),
+			(self.terminal.open_join_group, self.terminal.commit_join_group),
+		):
+			with self.subTest(mode=open_mode.__name__):
+				self.terminal.composer.text = "Черновик"
+				open_mode()
+				self.terminal.composer.text = "Ввод команды"
+				await commit()
+				self.assertFalse(self.terminal.bCreateGroup or self.terminal.bJoinGroup)
+				self.assertEqual(self.terminal.composer.text, "Черновик")
+
 	async def test_invite_picker_opens_closes_and_invites(self):
 		self.terminal.backend = CDemoBackend()
 		self.terminal.chatId = 1
@@ -2347,6 +2392,98 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		nBefore = len(self.terminal.backend.messages)
 		await self.terminal.commit_schedule()
 		self.assertEqual(len(self.terminal.backend.messages), nBefore)
+		self.assertEqual(self.terminal.composer.text, "текст")
+
+	async def test_schedule_switch_chat_saves_message_instead_of_delay(self):
+		await self.terminal.open_chat(1)
+		self.terminal.composer.text = "Черновик"
+		self.terminal.open_schedule_mode()
+		self.terminal.composer.text = "15"
+		await self.terminal.open_chat(2)
+		self.assertFalse(self.terminal.bScheduleMode)
+		await self.terminal.open_chat(1)
+		self.assertEqual(self.terminal.composer.text, "Черновик")
+
+	async def test_schedule_backend_rejection_preserves_draft_after_switch(self):
+		await self.terminal.open_chat(1)
+		self.terminal.composer.text = "Черновик"
+		self.terminal.open_schedule_mode()
+		self.terminal.composer.text = "15"
+
+		async def reject(*args, **kwargs):
+			await self.terminal.open_chat(2)
+			raise NotImplementedError("Отложенная отправка недоступна")
+
+		with patch.object(self.backend, "send", side_effect=reject), patch.object(self.terminal, "flash") as flash:
+			await self.terminal.commit_schedule()
+			flash.assert_not_called()
+		await self.terminal.open_chat(1)
+		self.assertEqual(self.terminal.composer.text, "Черновик")
+
+	async def test_scheduled_picker_keyboard_shows_only_active_chat_and_restores_focus(self):
+		from datetime import timedelta
+
+		with create_pipe_input() as input:
+			backend = CDemoBackend()
+			terminal = CTerminal(backend, "test", input=input, output=CScreenOutput())
+			task = asyncio.create_task(terminal.run())
+
+			async def wait_until(predicate):
+				while not predicate():
+					await asyncio.sleep(.01)
+
+			try:
+				await asyncio.wait_for(wait_until(lambda: 1 in terminal.ready), 2)
+				await backend.send(1, "Сразу")
+				await backend.send(1, "Отложено здесь", sendAt=timedelta(minutes=10))
+				await backend.send(2, "Отложено в другом чате", sendAt=timedelta(minutes=10))
+				for index in range(20):
+					await backend.send(1, f"Строка {index}", sendAt=timedelta(minutes=20 + index))
+				terminal.composer.text = "Черновик"
+				input.send_text("\x1bl")
+				await asyncio.wait_for(wait_until(lambda: terminal.bScheduledPickerOpen), 2)
+				self.assertIn("Отложено здесь", terminal.scheduledView.text)
+				self.assertNotIn("Сразу", terminal.scheduledView.text)
+				self.assertNotIn("в другом чате", terminal.scheduledView.text)
+				input.send_text("\x03\x1b[6~")
+				await asyncio.wait_for(wait_until(lambda: terminal.scheduledView.document.cursor_position_row > 0), 2)
+				self.assertEqual(terminal.composer.text, "Черновик")
+				nRow = terminal.scheduledView.document.cursor_position_row
+				input.send_text("\x1b[5~")
+				await asyncio.wait_for(wait_until(lambda: terminal.scheduledView.document.cursor_position_row < nRow), 2)
+				with patch.object(backend, "history", wraps=backend.history) as history:
+					input.send_text("\x1b[14~")
+					await asyncio.wait_for(wait_until(lambda: history.await_count == 1), 2)
+					history.assert_awaited_once_with(1, 100)
+				await terminal.restore_chat()
+				self.assertTrue(terminal.bScheduledPickerOpen)
+				self.assertTrue(terminal.app.layout.has_focus(terminal.scheduledView))
+				input.send_text("\x1b")
+				await asyncio.wait_for(wait_until(lambda: not terminal.bScheduledPickerOpen), 2)
+				self.assertTrue(terminal.app.layout.has_focus(terminal.composer))
+				self.assertEqual(terminal.composer.text, "Черновик")
+			finally:
+				input.send_text("\x11")
+				await asyncio.wait_for(task, 2)
+
+	async def test_scheduled_picker_only_removes_selected_row_after_success(self):
+		from datetime import timedelta
+
+		await self.terminal.open_chat(1)
+		await self.backend.send(1, "Первое", sendAt=timedelta(minutes=10))
+		await self.backend.send(1, "Второе", sendAt=timedelta(minutes=20))
+		await self.terminal.show_scheduled_picker()
+		view = self.terminal.scheduledView
+		view.buffer.cursor_position = view.document.translate_row_col_to_index(1, 0)
+		with patch.object(self.backend, "cancel_scheduled_message", side_effect=RuntimeError):
+			with self.assertRaises(RuntimeError):
+				await self.terminal.cancel_selected_scheduled_message()
+		self.assertIn("Второе", view.text)
+		with patch.object(self.backend, "cancel_scheduled_message") as cancel:
+			await self.terminal.cancel_selected_scheduled_message()
+			cancel.assert_awaited_once_with(self.backend.messages[-1].id)
+		self.assertIn("Первое", view.text)
+		self.assertNotIn("Второе", view.text)
 
 	async def test_help_picker_height_is_capped_and_not_fullscreen(self):
 		from max_term.tui import HELP_PICKER_MAX_HEIGHT, HELP_PICKER_MIN_HEIGHT, HELP_ROWS, POPUP_MAX_WIDTH
@@ -2480,7 +2617,7 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 					assert_padding(rows, "class:" + sClass, bFullFrame)
 				for sOpen, sClose, sState, sTitle in (
 						("\x1bOQ", "\x1bOQ", "bImagePickerOpen", "Вложения открытого чата"),
-						("\x1b[17~", "\x1b", "bFilePickerOpen", "Прикрепить изображение"),
+						("\x1b[17~", "\x1b", "bFilePickerOpen", "Прикрепить файл"),
 						("\x1b[20~", "\x1b[20~", "bScriptPickerOpen", "Скрипты")):
 					with self.subTest(dialog=sTitle):
 						nRender = terminal.app.render_counter
@@ -2745,6 +2882,18 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 				self.assertFalse(terminal.attachmentDrafts[1])
 				self.assertEqual(backend.messages[-1].text, "Подпись")
 				self.assertEqual(len(backend.messages[-1].images), 1)
+				for sName, data, sKey, sKind in (
+					("voice.ogg", b"OggS" + bytes(20), "\x1ba", "voice"),
+					("note.mp4", b"\x00\x00\x00\x18ftyp" + bytes(16), "\x1bv", "video_note"),
+				):
+					pMedia = Path(directory) / sName
+					pMedia.write_bytes(data)
+					input.send_text("\x1b[17~")
+					await wait_until(lambda: terminal.bFilePickerOpen)
+					terminal.filePath.text = str(pMedia)
+					input.send_text(sKey)
+					await wait_until(lambda: not terminal.bFilePickerOpen)
+					self.assertEqual(terminal.attachmentDrafts[1][-1].kind, sKind)
 			finally:
 				input.send_text("\x11")
 				await asyncio.wait_for(task, 2)

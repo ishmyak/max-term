@@ -19,7 +19,7 @@ class CLinksCopyTests(unittest.IsolatedAsyncioTestCase):
 		self.fail("Terminal did not process input or repaint")
 
 	async def test_links_click_wrap_selector_offsets_and_drag_selection(self):
-		with create_pipe_input() as input, patch("max_term.tui.webbrowser.open", return_value=True) as browser:
+		with create_pipe_input() as input, patch("max_term.tui_history.webbrowser.open", return_value=True) as browser:
 			backend = CDemoBackend()
 			message = CMessage("7", 1, "Иван❤️", "⚠️ Ссылка (https://example.org/a(b)).\nЕщё https://example.org/путь?q=1 и file:///tmp/private javascript:alert(1)")
 			backend.messages = [message]

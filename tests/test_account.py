@@ -585,6 +585,78 @@ class CAccountTests(unittest.IsolatedAsyncioTestCase):
 		self.assertEqual(options["attachments"][0].path, str(pFile))
 		self.assertEqual(await options["attachments"][0].read(), b"hello")
 
+	async def test_timed_media_uses_sdk_voice_and_video_note_with_duration(self):
+		from pymax import Voice, VideoNote
+		from pymax.files.base import TimedMediaFile
+		from max_term.outgoing import COutgoingFile
+
+		self.backend.client = MagicMock()
+		self.backend.callback = AsyncMock()
+		self.backend.client.send_message = AsyncMock(return_value=SimpleNamespace(
+			id=9, chat_id=-100, sender=None, text=None, time=0, attaches=[]))
+		for sKind, sName, mediaType in (("voice", "voice.ogg", Voice), ("video_note", "note.mp4", VideoNote)):
+			with self.subTest(kind=sKind), patch.object(TimedMediaFile, "get_duration", return_value=2500):
+				pMedia = Path(self.temp.name) / sName
+				await self.backend.send(-100, "", attachments=[COutgoingFile(pMedia, sName, sKind)])
+				media, = self.backend.client.send_message.await_args.kwargs["attachments"]
+				self.assertIsInstance(media, mediaType)
+				self.assertEqual(media.duration, 2500)
+
+	async def test_timed_media_without_duration_support_fails_before_upload(self):
+		from pymax.files.base import TimedMediaFile
+		from max_term.outgoing import COutgoingFile
+
+		self.backend.client = MagicMock(send_message=AsyncMock())
+		pMedia = Path(self.temp.name) / "voice.ogg"
+		with patch.object(TimedMediaFile, "get_duration", side_effect=RuntimeError):
+			with self.assertRaisesRegex(ValueError, r"max-term\[media\]"):
+				await self.backend.send(-100, "", attachments=[COutgoingFile(pMedia, pMedia.name, "voice")])
+		self.backend.client.send_message.assert_not_awaited()
+
+	async def test_scheduled_messages_use_delayed_history_and_delivery_time(self):
+		from pymax.api.messages.enums import ItemType
+
+		self.backend.client = MagicMock(is_connected=True)
+		messages = [SimpleNamespace(id=nId, chat_id=-100, sender=None, text=sText, time=10, attaches=[],
+			delayed_attributes=SimpleNamespace(time_to_fire=nTime))
+			for nId, sText, nTime in [(1, "Позже", 2500), (2, "Раньше", 1500)]]
+		self.backend.client.fetch_history = AsyncMock(return_value=messages)
+		result = await self.backend.scheduled_messages(-100)
+		self.backend.client.fetch_history.assert_awaited_once_with(
+			chat_id=-100, item_type=ItemType.DELAYED, forward=50, backward=50)
+		self.assertEqual([(item.text, item.timestamp) for item in result], [("Раньше", 1500), ("Позже", 2500)])
+
+	async def test_account_pin_and_unpin_use_chat_state(self):
+		pinned = SimpleNamespace(id=42, chat_id=-100, sender=None, text="Закреплено", time=10, attaches=[])
+		self.backend.client = MagicMock(is_connected=True, pin_message=AsyncMock(), get_chat=AsyncMock(
+			side_effect=[SimpleNamespace(pinned_message=pinned), SimpleNamespace(pinned_message=None)]))
+		self.backend.client._app.invoke = AsyncMock()
+		await self.backend.pin_message(-100, "42")
+		self.backend.client.pin_message.assert_awaited_once_with(chat_id=-100, message_id=42, notify_pin=False)
+		item, = await self.backend.pinned_messages(-100)
+		self.assertEqual((item.id, item.text), ("42", "Закреплено"))
+		await self.backend.unpin_message(-100)
+		self.backend.client._app.invoke.assert_awaited_once_with(Opcode.CHAT_UPDATE, {"chatId": -100, "pinMessageId": ""})
+		self.assertEqual(self.backend.client.get_chat.await_count, 2)
+
+	async def test_account_unpin_requires_cleared_pin_in_chat_state(self):
+		self.backend.client = MagicMock(is_connected=True, get_chat=AsyncMock(return_value=SimpleNamespace(
+			pinned_message=object())))
+		self.backend.client._app.invoke = AsyncMock()
+		with self.assertRaisesRegex(RuntimeError, "не подтвердил"):
+			await self.backend.unpin_message(-100)
+
+	async def test_scheduled_send_does_not_deliver_to_regular_history(self):
+		from datetime import timedelta
+
+		self.backend.client = MagicMock(is_connected=True)
+		self.backend.client.send_message = AsyncMock()
+		self.backend.callback = AsyncMock()
+		delay = timedelta(minutes=15)
+		await self.backend.send(-100, "Позже", sendAt=delay)
+		self.backend.client.send_message.assert_awaited_once_with(chat_id=-100, text="Позже", send_at=delay)
+		self.backend.callback.assert_not_awaited()
+
 	async def test_mixed_image_and_file_attachments_route_to_photo_and_file(self):
 		from max_term.outgoing import COutgoingFile, COutgoingImage
 		pImage = Path(self.temp.name) / "foto.png"

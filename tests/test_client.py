@@ -1,7 +1,9 @@
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
 from unittest.mock import AsyncMock, MagicMock
+from uuid import UUID
 
 import aiohttp
 
@@ -9,6 +11,73 @@ from max_term.bot import CBotBackend
 
 
 class CBotTests(unittest.IsolatedAsyncioTestCase):
+	async def test_scheduled_send_list_and_cancel_use_separate_endpoint(self):
+		backend = CBotBackend("test")
+		sendAt = datetime.now(timezone.utc) + timedelta(minutes=10)
+		nScheduledAt = int(sendAt.timestamp() * 1000)
+		message = self.make_message("mid.delayed")
+		message["scheduled_at"] = nScheduledAt
+		backend.request = AsyncMock(side_effect=[{"message": message}, {"messages": [message]}, {}])
+		backend.callback = AsyncMock()
+		await backend.send(-100, "Привет", sendAt=sendAt)
+		backend.callback.assert_not_awaited()
+		item, = await backend.scheduled_messages(-100)
+		self.assertEqual((item.id, item.timestamp), ("mid.delayed", nScheduledAt))
+		await backend.cancel_scheduled_message(item.id)
+		post, get, delete = backend.request.await_args_list
+		self.assertEqual(post.args, ("POST", "/scheduled-messages"))
+		self.assertEqual(post.kwargs["body"]["scheduled_at"], nScheduledAt)
+		self.assertEqual(UUID(post.kwargs["headers"]["Idempotency-key"]).version, 4)
+		self.assertEqual(get.kwargs["params"], {"chat_id": -100, "count": 100})
+		self.assertEqual(delete.args, ("DELETE", "/scheduled-messages"))
+		self.assertEqual(delete.kwargs["params"], {"message_id": "mid.delayed"})
+
+	async def test_cancel_scheduled_rejects_api_error_without_fallback(self):
+		backend = CBotBackend("test")
+		backend.request = AsyncMock(return_value={"code": "message.not.found", "message": "Not found"})
+		with self.assertRaisesRegex(RuntimeError, "не отменил"):
+			await backend.cancel_scheduled_message("mid.delayed")
+		backend.request.assert_awaited_once_with("DELETE", "/scheduled-messages", params={"message_id": "mid.delayed"})
+
+	async def test_scheduled_list_uses_requested_chat_when_recipient_chat_id_is_null(self):
+		backend = CBotBackend("test")
+		dialog = self.make_message("mid.dialog")
+		dialog["recipient"] = {"chat_id": None, "chat_type": "dialog", "user_id": 7}
+		dialog["scheduled_at"] = 1800000000000
+		other = self.make_message("mid.other")
+		other["recipient"]["chat_id"] = -200
+		other["scheduled_at"] = 1800000001000
+		backend.request = AsyncMock(return_value={"messages": [other, dialog]})
+		message, = await backend.scheduled_messages(-100)
+		self.assertEqual((message.chatId, message.id, message.timestamp), (-100, "mid.dialog", 1800000000000))
+
+	async def test_pin_list_and_unpin_use_chat_pin_endpoint(self):
+		backend = CBotBackend("test")
+		backend.request = AsyncMock(side_effect=[{"success": True}, {"message": self.make_message()}, {"success": True}])
+		await backend.pin_message(-100, "mid.1")
+		message, = await backend.pinned_messages(-100)
+		self.assertEqual(message.id, "mid.1")
+		await backend.unpin_message(-100)
+		self.assertEqual([call.args for call in backend.request.await_args_list],
+			[("PUT", "/chats/-100/pin"), ("GET", "/chats/-100/pin"), ("DELETE", "/chats/-100/pin")])
+		self.assertEqual(backend.request.await_args_list[0].kwargs["body"], {"message_id": "mid.1", "notify": False})
+
+	async def test_unpin_rejects_unsuccessful_json_response(self):
+		backend = CBotBackend("test")
+		backend.request = AsyncMock(return_value={"success": False, "code": "access.denied"})
+		with self.assertRaisesRegex(RuntimeError, "не открепил"):
+			await backend.unpin_message(-100)
+
+	async def test_timed_media_is_rejected_before_upload(self):
+		from max_term.outgoing import COutgoingFile
+
+		backend = CBotBackend("test")
+		backend.upload_image = AsyncMock()
+		for sKind in ("voice", "video_note"):
+			with self.subTest(kind=sKind), self.assertRaises(NotImplementedError):
+				await backend.send(-100, "", attachments=[COutgoingFile(Path("recording"), "Запись", sKind)])
+		backend.upload_image.assert_not_awaited()
+
 	def make_message(self, sId="mid.1"):
 		return {"body": {"mid": sId, "text": "Привет"}, "sender": {"name": "Иван", "user_id": 5}, "recipient": {"chat_id": -100}, "timestamp": 1000}
 

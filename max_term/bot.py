@@ -1,7 +1,9 @@
 import asyncio
 from collections import deque
+from datetime import datetime, timedelta, timezone
 import ssl
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import aiohttp
 
@@ -28,6 +30,8 @@ EXT_MIME = {
 
 class CBotBackend(CBackendBase):
 	"""Официальный Bot API. GET /chats отсутствует в актуальном API."""
+	canCancelScheduled = True
+
 	def __init__(self, sToken, chatIds=(), sCaFile=None):
 		super().__init__()
 		self.sToken = sToken
@@ -41,8 +45,8 @@ class CBotBackend(CBackendBase):
 		# Порядок вставки токенов (путь) для вытеснения старого сверх лимита.
 		self._uploadOrder = deque()
 
-	async def request(self, sMethod, sPath, params=None, body=None):
-		async with self.session.request(sMethod, "https://platform-api2.max.ru" + sPath, params=params, json=body, allow_redirects=False) as response:
+	async def request(self, sMethod, sPath, params=None, body=None, **options):
+		async with self.session.request(sMethod, "https://platform-api2.max.ru" + sPath, params=params, json=body, allow_redirects=False, **options) as response:
 			if response.status >= 300:
 				raise RuntimeError(f"MAX Bot API: HTTP {response.status}. Проверьте токен, доступ к чату и настройки Webhook.")
 			try:
@@ -52,11 +56,13 @@ class CBotBackend(CBackendBase):
 			except (aiohttp.ContentTypeError, ValueError):
 				raise RuntimeError("MAX Bot API вернул ответ, отличный от JSON. Проверьте настройки Webhook и доступность API.") from None
 
-	def convert(self, message):
+	def convert(self, message, chatId=None):
 		body = message.get("body") or {}
 		recipient = message.get("recipient") or {}
 		sender = message.get("sender") or {}
 		nChatId = recipient.get("chat_id")
+		if nChatId is None:
+			nChatId = chatId
 		if nChatId is None:
 			raise ValueError("В сообщении отсутствует chat_id")
 		sName = sender.get("name") or sender.get("first_name") or str(sender.get("user_id", "?"))
@@ -138,6 +144,41 @@ class CBotBackend(CBackendBase):
 		result = await self.request("GET", "/messages", params={"chat_id": chatId, "count": nCount})
 		return sorted((self.convert(message) for message in result.get("messages", [])), key=lambda message: message.timestamp)
 
+	async def pinned_messages(self, chatId):
+		result = await self.request("GET", f"/chats/{chatId}/pin")
+		if result.get("code"):
+			raise RuntimeError("MAX не вернул закреплённое сообщение.")
+		message = result.get("message")
+		return [self.convert(message)] if isinstance(message, dict) else []
+
+	async def scheduled_messages(self, chatId):
+		result = await self.request("GET", "/scheduled-messages", params={"chat_id": chatId, "count": 100})
+		messages = []
+		for item in result["messages"]:
+			message = self.convert(item, chatId)
+			if message.chatId != chatId:
+				continue
+			message.timestamp = int(item["scheduled_at"])
+			messages.append(message)
+		return sorted(messages, key=lambda message: message.timestamp)
+
+	async def cancel_scheduled_message(self, messageId):
+		if not messageId:
+			raise ValueError("MAX не вернул ID отложенного сообщения.")
+		result = await self.request("DELETE", "/scheduled-messages", params={"message_id": messageId})
+		if result.get("code") or result.get("success") is False:
+			raise RuntimeError("MAX не отменил отправку отложенного сообщения.")
+
+	async def pin_message(self, chatId, messageId):
+		result = await self.request("PUT", f"/chats/{chatId}/pin", body={"message_id": messageId, "notify": False})
+		if result.get("success") is not True:
+			raise RuntimeError("MAX не закрепил сообщение.")
+
+	async def unpin_message(self, chatId):
+		result = await self.request("DELETE", f"/chats/{chatId}/pin")
+		if result.get("success") is not True:
+			raise RuntimeError("MAX не открепил сообщение.")
+
 	async def upload_image(self, image):
 		if image.path in self.uploadTokens:
 			return self.uploadTokens[image.path]
@@ -170,13 +211,27 @@ class CBotBackend(CBackendBase):
 	async def send(self, chatId, sText, attachments=(), replyTo=None, sendAt=None):
 		if replyTo is not None:
 			raise NotImplementedError("Ответы доступны в режиме личного аккаунта и деморежиме.")
-		if sendAt is not None:
-			raise NotImplementedError("Отложенная отправка доступна в режиме личного аккаунта.")
+		if any(getattr(item, "kind", "image") in ("voice", "video_note") for item in attachments):
+			raise NotImplementedError("Голосовые и круглые видео доступны в режиме личного аккаунта.")
 		if len(sText) > 4000:
 			raise ValueError("Bot API допускает не более 4000 символов.")
 		body = {"text": sText}
+		if sendAt is not None:
+			now = datetime.now(timezone.utc)
+			if isinstance(sendAt, timedelta):
+				sendAt = now + sendAt
+			nScheduledAt = int(sendAt.timestamp() * 1000) if isinstance(sendAt, datetime) else sendAt * 1000
+			if nScheduledAt <= int(now.timestamp() * 1000) or nScheduledAt > int((now + timedelta(days=365)).timestamp() * 1000):
+				raise ValueError("Задержка для бота должна быть больше нуля и не превышать 365 дней.")
+			body["scheduled_at"] = nScheduledAt
 		if attachments:
 			body["attachments"] = [{"type": "image", "payload": {"token": await self.upload_image(image)}} for image in attachments]
+		if sendAt is not None:
+			result = await self.request("POST", "/scheduled-messages", params={"chat_id": chatId},
+				body=body, headers={"Idempotency-key": str(uuid4())})
+			if not isinstance(result.get("message"), dict):
+				raise RuntimeError("MAX не подтвердил планирование сообщения.")
+			return
 		result = await self.request("POST", "/messages", params={"chat_id": chatId}, body=body)
 		await self.deliver(self.convert(result["message"]))
 

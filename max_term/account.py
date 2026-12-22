@@ -804,10 +804,45 @@ class CAccountBackend(CBackendBase):
 			if link is not None and getattr(link, "type", None) == "REPLY" and getattr(link, "message", None) is not None:
 				yield link.message.sender
 
+	async def pinned_messages(self, chatId):
+		chat = await self.call_connected(lambda: self.client.get_chat(chat_id=chatId))
+		message = chat.pinned_message
+		return [self.convert(message, chatId)] if message is not None else []
+
+	async def pin_message(self, chatId, messageId):
+		await self.call_connected(lambda: self.client.pin_message(
+			chat_id=chatId, message_id=int(messageId), notify_pin=False))
+
+	async def unpin_message(self, chatId):
+		from pymax.protocol import Opcode
+
+		async def unpin():
+			# PyMax требует int; в протоколе CHAT_UPDATE пустая строка снимает закреп.
+			await self.client._app.invoke(Opcode.CHAT_UPDATE, {"chatId": chatId, "pinMessageId": ""})
+			chat = await self.client.get_chat(chat_id=chatId)
+			if chat.pinned_message is not None:
+				raise RuntimeError("MAX не подтвердил снятие закрепления.")
+
+		await self.call_connected(unpin)
+
+	async def scheduled_messages(self, chatId):
+		from pymax.api.messages.enums import ItemType
+
+		messages = await self.call_connected(lambda: self.client.fetch_history(
+			chat_id=chatId, item_type=ItemType.DELAYED, forward=50, backward=50))
+		converted = []
+		for message in messages:
+			item = self.convert(message, chatId)
+			delayed = getattr(message, "delayed_attributes", None)
+			if delayed is not None:
+				item.timestamp = delayed.time_to_fire
+			converted.append(item)
+		return sorted(converted, key=lambda message: message.timestamp)
+
 	async def send(self, chatId, sText, attachments=(), replyTo=None, sendAt=None):
 		options = {}
 		if attachments:
-			from pymax import File, Photo, Video
+			from pymax import File, Photo, Video, VideoNote, Voice
 			options["attachments"] = []
 			for item in attachments:
 				sKind = getattr(item, "kind", "image")
@@ -815,6 +850,16 @@ class CAccountBackend(CBackendBase):
 					options["attachments"].append(Photo(path=str(item.path)))
 				elif sKind == "video":
 					options["attachments"].append(Video(path=str(item.path)))
+				elif sKind in ("voice", "video_note"):
+					mediaType = Voice if sKind == "voice" else VideoNote
+					media = mediaType(path=str(item.path))
+					try:
+						media.duration = await media.get_duration()
+					except RuntimeError as error:
+						raise ValueError("Для голосовых и круглых видео установите max-term[media].") from error
+					if media.duration <= 0:
+						raise ValueError("Длительность вложения должна быть больше нуля.")
+					options["attachments"].append(media)
 				else:
 					options["attachments"].append(File(path=str(item.path)))
 		if replyTo is not None:
@@ -829,6 +874,8 @@ class CAccountBackend(CBackendBase):
 					app.api.uploads = CPhotoUploadService(app.api.uploads)
 			return await self.client.send_message(chat_id=chatId, text=sText or None, **options)
 		message = await self.call_connected(send)
+		if sendAt is not None:
+			return
 		converted = self.convert(message, chatId)
 		converted.sender = "Вы"
 		await self.deliver(converted)

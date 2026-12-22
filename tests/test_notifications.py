@@ -20,6 +20,26 @@ class CNotificationTests(unittest.IsolatedAsyncioTestCase):
 				await asyncio.sleep(.01)
 		await asyncio.wait_for(wait(), 3)
 
+	async def test_focus_speech_follows_tab_without_repeating_on_redraw(self):
+		with create_pipe_input() as input, patch.dict(os.environ, {"MAX_TERM_SPEAK_FOCUS": "1"}), \
+				patch("max_term.accessibility.shutil.which", return_value="/usr/bin/spd-say"):
+			terminal = CTerminal(CDemoBackend(), "test", input=input, output=DummyOutput())
+			with patch.object(terminal.focusSpeech, "speak", new_callable=AsyncMock) as speak:
+				task = asyncio.create_task(terminal.run())
+				try:
+					await self.wait_until(lambda: speak.await_count == 1 and 1 in terminal.ready)
+					speak.assert_awaited_with("Поле сообщения")
+					input.send_text("\t")
+					await self.wait_until(lambda: speak.await_count == 2)
+					speak.assert_awaited_with("Список чатов")
+					nRender = terminal.app.render_counter
+					terminal.app.invalidate()
+					await self.wait_until(lambda: terminal.app.render_counter > nRender)
+					self.assertEqual(speak.await_count, 2)
+				finally:
+					input.send_text("\x11")
+					await asyncio.wait_for(task, 3)
+
 	async def test_only_new_incoming_messages_in_inactive_running_window_notify(self):
 		for nChatId in (1, 2):
 			for sSender, bFocused, bReporting, bRunning, bDuplicate, bBusy, bNotify in (

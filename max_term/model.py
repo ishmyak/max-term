@@ -8,6 +8,10 @@ def safe_text(value):
 	return "".join(c for c in str(value or "") if c in "\n\t" or not unicodedata.category(c).startswith("C"))
 
 
+def single_line(value):
+	return safe_text(value).replace("\n", " ").replace("\t", " ")
+
+
 @dataclass
 class CChat:
 	id: int
@@ -89,6 +93,8 @@ class CBackendBase:
 	опциональные возможности объявлены здесь заглушками с понятными
 	сообщениями, чтобы вызывающий код не зависел от hasattr-проверок.
 	"""
+	canCancelScheduled = False
+
 	def __init__(self):
 		# Колбэки входящих событий «жизни» чата: UI подписывается в run(),
 		# режимы (личный аккаунт, бот, демо) инициализируют их None, чтобы
@@ -106,6 +112,21 @@ class CBackendBase:
 
 	async def history(self, chatId, nCount=30):
 		raise NotImplementedError("История недоступна в этом режиме.")
+
+	async def scheduled_messages(self, chatId):
+		raise NotImplementedError("Просмотр отложенных сообщений недоступен в этом режиме.")
+
+	async def cancel_scheduled_message(self, messageId):
+		raise NotImplementedError("Отмена отложенных сообщений недоступна в этом режиме.")
+
+	async def pinned_messages(self, chatId):
+		return None
+
+	async def pin_message(self, chatId, messageId):
+		raise NotImplementedError("Закрепление недоступно в этом режиме.")
+
+	async def unpin_message(self, chatId):
+		raise NotImplementedError("Открепление недоступно в этом режиме.")
 
 	async def send(self, chatId, sText, attachments=(), replyTo=None, sendAt=None):
 		raise NotImplementedError("Отправка недоступна в этом режиме.")
@@ -232,6 +253,11 @@ class CDemoBackend(CBackendBase):
 
 	async def history(self, chatId, nCount=30):
 		return [message for message in self.messages if message.chatId == chatId][-nCount:]
+
+	async def scheduled_messages(self, chatId):
+		nNow = int(datetime.now().timestamp() * 1000)
+		return sorted((message for message in self.messages
+			if message.chatId == chatId and message.timestamp > nNow), key=lambda message: message.timestamp)
 
 	async def send(self, chatId, sText, attachments=(), replyTo=None, sendAt=None):
 		images = [CImage(item.path.as_uri(), item.name, str(item.path)) for item in attachments]

@@ -12,6 +12,7 @@ dependencies = ["prompt-toolkit>=3.0,<4", "aiohttp>=3.13.5,<4"]
 
 [project.optional-dependencies]
 account = ["maxapi-python==2.5.0"]
+media = ["maxapi-python[video]==2.5.0"]
 
 [project.scripts]
 max-term = "max_term.cli:main"

@@ -17,6 +17,13 @@ from max_term.image_preview import image_place, main, navigation_code, scroll_im
 
 
 class CImagePreviewTests(unittest.IsolatedAsyncioTestCase):
+	def setUp(self):
+		directory = tempfile.TemporaryDirectory()
+		self.addCleanup(directory.cleanup)
+		environment = patch.dict(os.environ, {"XDG_STATE_HOME": directory.name, "MAX_TERM_LOG_DIR": ""})
+		environment.start()
+		self.addCleanup(environment.stop)
+
 	async def test_left_release_closes_but_wheel_motion_and_other_buttons_do_not(self):
 		with create_pipe_input() as input:
 			output = StringIO()

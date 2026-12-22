@@ -2,7 +2,7 @@ import asyncio
 import base64
 import logging
 from collections import defaultdict, OrderedDict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import importlib.metadata as _metadata
 
 logger = logging.getLogger(__name__)
@@ -19,25 +19,31 @@ except _metadata.PackageNotFoundError:
 HELP_TITLE = f"Справка: горячие клавиши · v{APP_VERSION}"
 
 
-# Частота фонового опроса присутствия контактов (страховка к push-событиям).
-PRESENCE_POLL_SECONDS = 120
-
-
 @dataclass
 class CAttachmentChoice:
 	"""Вариант пикера вложений: само вложение и строка-метка."""
 	attachment: object
 	label: str
-from datetime import datetime, timezone
 import os
-import re
 import shutil
 from urllib.parse import urlsplit
-import webbrowser
 from pathlib import Path
 
-# Каталог пользовательских скриптов (F9): scripts/ рядом с приложением.
-SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+# Штатные скрипты (F9) в рабочей копии проекта.
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = PROJECT_DIR / "scripts" if (PROJECT_DIR / "max-term").is_file() else None
+
+
+def scripts_directory():
+	if SCRIPTS_DIR is not None and SCRIPTS_DIR.is_dir():
+		return SCRIPTS_DIR
+	sConfigHome = os.environ.get("XDG_CONFIG_HOME")
+	configHome = Path(sConfigHome) if sConfigHome else Path.home() / ".config"
+	if not configHome.is_absolute():
+		configHome = Path.home() / ".config"
+	return configHome / "max-term" / "scripts"
+
+
 SCRIPT_TIMEOUT_SECONDS = 30
 # Меню скриптов: две колонки, ширина по колонкам + запас, но в пределах,
 # чтобы короткий список не растягивал оверлей на весь терминал.
@@ -48,7 +54,6 @@ SCRIPT_PICKER_PADDING = 4
 SCRIPT_PICKER_COLUMN_GAP = 3
 SCRIPT_PICKER_HEIGHT = 10
 # Расширения медиа, прикрепляемых как видео-сообщение (pymax Video), а не документ.
-VIDEO_EXTENSIONS = frozenset({".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".mpg", ".mpeg", ".ogv", ".ts"})
 # Единый максимум ширины центрированных попапов-списков (темы/справка/закреплённые),
 # чтобы списки не прыгали по ширине между командами.
 POPUP_MAX_WIDTH = 62
@@ -111,6 +116,8 @@ HELP_ROWS = (
 	("Home/End", "В начало / в конец истории"),
 	("Alt+X", "Убрать последнее вложение"),
 	("Alt+P", "Закреплённые сообщения"),
+	("Alt+B", "Закрепить последнее сообщение"),
+	("Alt+U", "Открепить сообщение чата"),
 	("Alt+F", "Переслать последнее сообщение в чат"),
 	("Alt+M", "Отметить прочитанным до последнего сообщения"),
 	("Alt+E", "Редактировать последнее своё сообщение"),
@@ -119,6 +126,7 @@ HELP_ROWS = (
 	("Alt+I", "Пригласить в открытую группу"),
 	("Alt+K", "Удалить участника из группы"),
 	("Alt+S", "Отложить отправку"),
+	("Alt+L", "Отложенные сообщения открытого чата"),
 	("/", "Поиск чата"),
 	("Ctrl+F", "Поиск по истории"),
 	("Ctrl+N/P", "Следующее/предыдущее совпадение поиска"),
@@ -126,156 +134,38 @@ HELP_ROWS = (
 	("Ctrl+S", "Сохранить копию вложения (в пикере F2)"),
 )
 
-# Палитра эмодзи для ввода в сообщение (кликабельная строка над композером).
-# Расширена до 20 популярных эмодзи (задача 25): первые 10 — прежние, далее
-# добавлены по мировой статистике популярности (crying, fire, hearts, sparkles…).
-EMOJI_PICKER = ("🙂", "😀", "😂", "😉", "😍", "😢", "👍", "👎", "❤", "🎉",
-	"😭", "🔥", "🥰", "😊", "🙏", "😅", "✨", "🤣", "💯", "😬")
-
 from prompt_toolkit.application import Application
-from prompt_toolkit.application.current import get_app
 from prompt_toolkit.clipboard import ClipboardData
 from prompt_toolkit.completion import PathCompleter
 from prompt_toolkit.data_structures import Point
-from prompt_toolkit.document import Document
-from prompt_toolkit.filters import Condition, has_focus
-from prompt_toolkit.key_binding import KeyBindings
-from prompt_toolkit.key_binding.bindings.scroll import scroll_page_down, scroll_page_up
+from prompt_toolkit.filters import Condition
 from prompt_toolkit.layout import ConditionalContainer, Dimension, Float, FloatContainer, HSplit, Layout, VSplit, Window
 from prompt_toolkit.layout.containers import ScrollOffsets
-from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
+from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.layout.layout import walk
-from prompt_toolkit.layout.margins import Margin
 from prompt_toolkit.mouse_events import MouseButton, MouseEventType
-from prompt_toolkit.patch_stdout import patch_stdout
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.styles import DynamicStyle, Style, merge_styles
-from prompt_toolkit.layout.processors import Processor, Transformation
 from prompt_toolkit.widgets import TextArea
 
-from .history_render import build_history
-from .model import CChat, file_marker, format_message, safe_text, REACTIONS, reaction_key
-from .outgoing import CClipboard, COutgoingFile, COutgoingImages
-from .images import image_format
-from .logging_setup import get_log_path, get_error_revision, get_error_text
+from .accessibility import CFocusSpeech
+from .model import format_message, single_line
+from .outgoing import CClipboard
 from .themes import DEFAULT_THEME, theme_names, theme_style
 from .thumbnails import CThumbnailRenderer, THUMBNAIL_COLUMNS, THUMBNAIL_INDENT
+from .tui_bindings import CTerminalBindings
+from .tui_composer import CComposer, EMOJI_PICKER as EMOJI_PICKER
+from .tui_history import CHistory, CImageHistoryControl, CReactionProcessor, CTransparentScrollbar
+from .tui_sidebar import CSidebar
+from .tui_tasks import CTerminalTasks
 
 
 ERROR_INDICATOR_SECONDS = 5
-# Период опроса маркера ошибок (.error-файла). Раньше был жёсткий 0.25 с — избыточный
-# I/O (stat файла) в критичной по энергии и событийной задаче; 1 с достаточно для
-# индикатора ошибок.
-ERROR_POLL_SECONDS = 1.0
-
-# Сколько секунд показывать статус «Собеседник печатает…» до автосброса.
-TYPING_TIMEOUT_SECONDS = 3.0
-
 # Сколько секунд держать транзиентное сообщение статуса (flash) до авто-гашения.
 STATUS_FLASH_SECONDS = 5.0
 
 
-def single_line(value):
-	return safe_text(value).replace("\n", " ").replace("\t", " ")
-
-
-def display_character(character):
-	# These sequences change terminal grapheme width without changing toolkit cells.
-	if character in ("\ufe0f", "\u20e3") or "\U0001f3fb" <= character <= "\U0001f3ff":
-		return ""
-	if "\U0001f1e6" <= character <= "\U0001f1ff":
-		return chr(ord("A") + ord(character) - 0x1f1e6)
-	return character
-
-
-class CTransparentScrollbar(Margin):
-	def __init__(self, window):
-		self.window = window
-
-	def get_width(self, get_ui_content):
-		return 1
-
-	def create_margin(self, info, width, height):
-		if not height:
-			return []
-		heights = [info.get_height_for_line(nLine) for nLine in range(info.ui_content.line_count)]
-		nTotal = sum(heights)
-		nAbove = sum(heights[:info.vertical_scroll]) + self.window.vertical_scroll_2
-		nThumb = min(height, max(1, height * height // max(1, nTotal)))
-		nTop = min(height - nThumb, (height - nThumb) * nAbove // max(1, nTotal - height))
-		return [("class:scrollbar.thumb" if nTop <= nRow < nTop + nThumb else "class:scrollbar.track",
-			" \n") for nRow in range(height)]
-
-
-class CReactionProcessor(Processor):
-	def __init__(self, terminal):
-		self.terminal = terminal
-
-	def apply_transformation(self, ti):
-		nOffset = ti.document.translate_row_col_to_index(ti.lineno, 0)
-		nEnd = nOffset + len(ti.document.lines[ti.lineno])
-		ranges = [(nStart, nStop) for nStart, nStop in self.terminal.ownReactionRanges if nStart < nEnd and nStop > nOffset]
-		links = [(nStart, nStop) for nStart, nStop, sUrl in self.terminal.linkRanges if nStart < nEnd and nStop > nOffset]
-		shares = [(nStart, nStop) for nStart, nStop, sUrl in self.terminal.shareRanges if nStart < nEnd and nStop > nOffset]
-		replies = [(nStart, nStop) for nStart, nStop, *_ in self.terminal.replyLineRanges if nStart < nEnd and nStop > nOffset]
-		pins = [(nStart, nStop) for nStart, nStop, *_ in self.terminal.pinnedRanges if nStart < nEnd and nStop > nOffset]
-		search = [(nStart, nStop) for nStart, nStop in self.terminal.searchRanges if nStart < nEnd and nStop > nOffset]
-		fragments = []
-		sourceToDisplay = []
-		displayToSource = []
-		nSource = 0
-		for sStyle, sText, *rest in ti.fragments:
-			for character in sText:
-				sourceToDisplay.append(len(displayToSource))
-				bOwn = any(nStart <= nOffset < nEnd for nStart, nEnd in ranges)
-				sDisplay = display_character(character)
-				bLink = any(nStart <= nOffset < nStop for nStart, nStop in links)
-				bShare = any(nStart <= nOffset < nStop for nStart, nStop in shares)
-				bReply = any(nStart <= nOffset < nStop for nStart, nStop in replies)
-				bPin = any(nStart <= nOffset < nStop for nStart, nStop in pins)
-				bSearch = any(nStart <= nOffset < nStop for nStart, nStop in search)
-				fragments.append((sStyle + (" class:reaction.own" if bOwn else "") + (" class:reply" if bReply else "") + (" class:pin" if bPin else "") + (" class:search.hit" if bSearch else "") + (" class:link" if (bLink or bShare) else ""), sDisplay))
-				displayToSource.extend([nSource] * len(sDisplay))
-				nSource += 1
-				nOffset += 1
-		sourceToDisplay.append(len(displayToSource))
-		displayToSource.append(nSource)
-		return Transformation(fragments,
-			source_to_display=lambda nColumn: sourceToDisplay[min(nColumn, len(sourceToDisplay) - 1)],
-			display_to_source=lambda nColumn: displayToSource[min(nColumn, len(displayToSource) - 1)])
-
-
-class CImageHistoryControl(BufferControl):
-	def __init__(self, buffer, onImageClick, processor=None, onScroll=None):
-		super().__init__(buffer=buffer, focusable=True, focus_on_click=True, input_processors=[processor] if processor else [])
-		self.onImageClick = onImageClick
-		self.onScroll = onScroll
-		self.nMouseDownIndex = None
-		self.bDragged = False
-
-	def mouse_handler(self, event):
-		if event.event_type in (MouseEventType.SCROLL_UP, MouseEventType.SCROLL_DOWN):
-			return self.onScroll(event) if self.onScroll else NotImplemented
-		nColumn = event.position.x
-		if self._last_get_processed_line:
-			nColumn = self._last_get_processed_line(event.position.y).display_to_source(nColumn)
-		nIndex = self.buffer.document.translate_row_col_to_index(event.position.y, nColumn)
-		if event.button == MouseButton.LEFT and event.event_type == MouseEventType.MOUSE_DOWN:
-			get_app().layout.focus(self)
-			self.nMouseDownIndex = nIndex
-			self.bDragged = False
-		elif event.event_type == MouseEventType.MOUSE_MOVE and self.nMouseDownIndex is not None:
-			self.bDragged = True
-		elif event.button == MouseButton.LEFT and event.event_type == MouseEventType.MOUSE_UP:
-			bClick = not self.bDragged and self.nMouseDownIndex in (None, nIndex)
-			self.nMouseDownIndex = None
-			self.bDragged = False
-			if bClick and self.onImageClick(nIndex):
-				return None
-		return super().mouse_handler(event)
-
-
-class CTerminal:
+class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings):
 	def __init__(self, backend, sMode, input=None, output=None, sImageProxy=None, sImageCaFile=None, sStateDir=None):
 		self.backend = backend
 		self.sStateDir = sStateDir
@@ -286,6 +176,10 @@ class CTerminal:
 		self.bDateFilterOpen = False
 		self.bAtHistoryEnd = True
 		self.bPinnedPickerOpen = False
+		self.bScheduledPickerOpen = False
+		self.bScheduledLoading = False
+		self.bScheduledCancelling = False
+		self.scheduledList = []
 		self.nPinnedIndex = 0
 		self.pinnedList = []
 		self.bChromeVisible = True
@@ -438,9 +332,10 @@ class CTerminal:
 			VSplit([
 				Window(char="│", width=1, style="class:picker.border"),
 				HSplit([
-					Window(FormattedTextControl("Прикрепить изображение"), height=1, style="class:panel.title"),
+					Window(FormattedTextControl("Прикрепить файл"), height=1, style="class:panel.title"),
 					self.filePath,
 					Window(FormattedTextControl("Enter: прикрепить · Tab: дополнить путь · Esc: отмена"), height=1),
+					Window(FormattedTextControl("Alt+A: голосовое OGG · Alt+V: круглое видео MP4"), height=1),
 					Window(FormattedTextControl(lambda: single_line(self.sStatus)), height=1),
 				]),
 				Window(char="│", width=1, style="class:picker.border"),
@@ -527,6 +422,13 @@ class CTerminal:
 				Window(char="│", width=1, style="class:picker.border"),
 			]),
 			Window(char="─", height=1, style="class:picker.border"),
+		], style="class:picker", modal=True)
+		self.scheduledView = TextArea(read_only=True, scrollbar=True, wrap_lines=True)
+		scheduledPicker = HSplit([
+			Window(FormattedTextControl("Отложенные сообщения"), height=1, style="class:panel.title"),
+			self.scheduledView,
+			Window(FormattedTextControl(lambda: "↑↓: прокрутить · Esc: закрыть"
+				+ (" · Delete: отменить отправку" if self.backend.canCancelScheduled else "")), height=1),
 		], style="class:picker", modal=True)
 		self.inviteControl = FormattedTextControl(self.invite_fragments, focusable=True,
 			get_cursor_position=lambda: Point(0, self.nInviteIndex))
@@ -652,7 +554,7 @@ class CTerminal:
 			self.clearFloat,
 			self.newMessagesFloat,
 			Float(width=lambda: min(ATTACH_PICKER_MAX_WIDTH, self.app.output.get_size().columns),
-				top=2, height=6, z_index=2,
+				top=2, height=7, z_index=2,
 				content=ConditionalContainer(filePicker, filter=Condition(lambda: self.bFilePickerOpen))),
 			Float(width=lambda: min(POPUP_MAX_WIDTH, self.app.output.get_size().columns),
 				height=lambda: min(len(self.themeNames) + 5, self.app.output.get_size().rows),
@@ -664,6 +566,9 @@ class CTerminal:
 			Float(width=lambda: min(POPUP_MAX_WIDTH, self.app.output.get_size().columns),
 				height=lambda: min(len(self.pinnedList) + 4, self.app.output.get_size().rows),
 				z_index=3, content=ConditionalContainer(pinnedPicker, filter=Condition(lambda: self.bPinnedPickerOpen))),
+			Float(width=lambda: min(POPUP_MAX_WIDTH, self.app.output.get_size().columns),
+				height=lambda: min(16, self.app.output.get_size().rows), z_index=3,
+				content=ConditionalContainer(scheduledPicker, filter=Condition(lambda: self.bScheduledPickerOpen))),
 			Float(width=lambda: min(POPUP_MAX_WIDTH, self.app.output.get_size().columns),
 				height=lambda: min(len(self.chatList) + 4, self.app.output.get_size().rows),
 				z_index=3, content=ConditionalContainer(chatPicker, filter=Condition(lambda: self.bChatPickerOpen))),
@@ -679,77 +584,30 @@ class CTerminal:
 					style="class:error.indicator", wrap_lines=False),
 					filter=Condition(lambda: self.bErrorVisible)))]), focused_element=self.composer)
 		baseStyle = Style.from_dict({})
+		self.focusSpeech = CFocusSpeech({
+			self.chatControl: "Список чатов",
+			self.history.control: "История сообщений",
+			self.composer.control: "Поле сообщения",
+			self.chatFilter.control: "Поиск чата",
+			self.historySearch.control: "Поиск по истории",
+			self.dateFilter.control: "Переход к дате",
+			self.filePath.control: "Путь к вложению",
+			self.imageControl: "Вложения чата",
+			self.scriptControl: "Скрипты",
+			self.themeControl: "Темы",
+			self.helpControl: "Справка",
+			self.pinnedControl: "Закреплённые сообщения",
+			self.scheduledView.control: "Отложенные сообщения",
+			self.chatPickControl: "Выбор чата для пересылки",
+			self.inviteControl: "Приглашение участника",
+			self.removeControl: "Удаление участника",
+		})
 		self.app = Application(layout=layout, key_bindings=self.key_bindings(), full_screen=True, mouse_support=True,
 			input=input, output=output, before_render=self.prepare_render, after_render=self.render_thumbnails,
 			style=merge_styles([baseStyle, DynamicStyle(lambda: self.themeStyle)]))
 
-		self.app.after_render += self.emoji_mouse_handlers
-
 		if os.environ.get("KITTY_WINDOW_ID") and isinstance(self.app.output, Vt100_Output) and shutil.which("convert"):
 			self.thumbnails = CThumbnailRenderer(self.app, self.prepare_thumbnail)
-
-	def emoji_fragments(self):
-		if not self.bEmojiPickerOpen:
-			return [("", "[🙂]", self.toggle_emoji_picker)]
-		fragments = [("", "[")]
-		for nIndex, sEmoji in enumerate(EMOJI_PICKER):
-			if nIndex:
-				fragments.append(("", " "))
-			def insert_emoji(event, sText=sEmoji):
-				if event.button == MouseButton.LEFT and event.event_type == MouseEventType.MOUSE_UP:
-					self.composer.buffer.insert_text(sText)
-					self.app.layout.focus(self.composer)
-					self.bEmojiPickerOpen = True
-					self.app.invalidate()
-			fragments.append(("", sEmoji, insert_emoji))
-		fragments.append(("", "]"))
-		return fragments
-
-	def toggle_emoji_picker(self, event):
-		if event.button == MouseButton.LEFT and event.event_type == MouseEventType.MOUSE_UP:
-			self.bEmojiPickerOpen = not self.bEmojiPickerOpen
-			self.app.invalidate()
-
-	def emoji_mouse_handlers(self, app):
-		if not self.bEmojiPickerOpen:
-			return
-		# Dismiss before dispatch; an emoji callback keeps the panel open.
-		handlers = app.renderer.mouse_handlers.mouse_handlers
-		size = app.output.get_size()
-		wrapped = {}
-		for nY in range(size.rows):
-			for nX in range(size.columns):
-				handler = handlers[nY][nX]
-				if handler not in wrapped:
-					def on_mouse(event, original=handler):
-						if event.button == MouseButton.LEFT and event.event_type == MouseEventType.MOUSE_UP:
-							self.bEmojiPickerOpen = False
-							app.invalidate()
-						return original(event)
-					wrapped[handler] = on_mouse
-				handlers[nY][nX] = wrapped[handler]
-
-	def reply_banner_text(self):
-		target = self.replyTarget
-		if target is None:
-			return ""
-		return f"↩ Ответ на сообщение от {single_line(target.sender)}: {single_line(target.text)[:120]} · Esc: отменить"
-
-	def set_reply_target(self, message):
-		self.replyTarget = message
-		self.reactionSelector = None
-		self.focus_composer()
-		self.render_history()
-		self.app.invalidate()
-		self.set_status(f"Ответ на сообщение от {single_line(message.sender)} · Enter: отправить · Esc: отменить")
-
-	def reply_to_last(self):
-		messages = self.messages.get(self.chatId, {})
-		if self.chatId is None or not messages:
-			self.set_status("Нет сообщений для ответа: откройте чат и дождитесь истории")
-			return
-		message = max(messages.values(), key=lambda item: item.timestamp)
-		self.set_reply_target(message)
 
 	def copy_message_text(self):
 		"""Скопировать текст последнего сообщения открытого чата в буфер обмена."""
@@ -831,86 +689,12 @@ class CTerminal:
 		self.app.invalidate()
 		self.flash("Отмечено прочитанным")
 
-	def open_edit_mode(self):
-		"""Alt+E: начать редактирование последнего своего сообщения открытого чата.
-
-		Текст сообщения копируется в композер и включается режим редактирования;
-		Enter сохранит изменения, Esc отменит и вернёт прежний черновик.
-		"""
-		if self.chatId is None:
-			self.set_status("Сначала откройте чат")
-			return
-		messages = self.messages.get(self.chatId, {})
-		if not messages:
-			self.set_status("Нет сообщений для редактирования")
-			return
-		message = max(messages.values(), key=lambda item: item.timestamp)
-		if message.sender != "Вы":
-			self.set_status("Редактировать можно только своё сообщение")
-			return
-		# Сохраняем текущий черновик, чтобы вернуть его при отмене.
-		self.editClearedDraft = self.composer.text
-		self.composer.buffer.reset()
-		self.composer.buffer.insert_text(message.text or "")
-		self.bEditing = True
-		self.editChatId = message.chatId
-		self.editMessageId = message.id
-		self.app.invalidate()
-		self.set_status("Редактирование: Enter — сохранить · Esc — отменить")
-
-	async def edit_current_message(self):
-		"""Enter в режиме редактирования: сохранить изменения последнего своего сообщения."""
-		chatId = self.editChatId
-		messageId = self.editMessageId
-		sText = self.composer.text
-		if not sText.strip():
-			self.set_status("Нельзя оставить сообщение пустым")
-			return
-		try:
-			await self.backend.edit_message(chatId, messageId, sText)
-		except NotImplementedError as error:
-			self.set_status(single_line(error))
-			return
-		except ValueError as error:
-			self.set_status(single_line(error))
-			return
-		except Exception:
-			logger.exception("Не удалось отредактировать сообщение")
-			self.set_status("Не удалось отредактировать сообщение. Проверьте соединение.")
-			return
-		# Обновляем текст сообщения в локальном кэше и сбрасываем режим.
-		message = self.messages.get(chatId, {}).get(messageId)
-		if message is not None:
-			message.text = sText
-		self.bEditing = False
-		self.editChatId = None
-		self.editMessageId = None
-		self.editClearedDraft = ""
-		self.composer.buffer.reset()
-		self.render_history()
-		self.app.invalidate()
-		self.flash("Сообщение изменено")
-
-	def cancel_edit_mode(self):
-		"""Esc в режиме редактирования: отменить и вернуть прежний черновик композера."""
-		sDraft = self.editClearedDraft
-		self.bEditing = False
-		self.editChatId = None
-		self.editMessageId = None
-		self.editClearedDraft = ""
-		# Всегда сбрасываем композер: в нём сейчас текст редактируемого сообщения,
-		# а в editClearedDraft лежит черновик пользователя на момент входа в режим
-		# (пустой — если черновика не было, тогда композер просто очищается).
-		self.composer.buffer.reset()
-		if sDraft:
-			self.composer.buffer.insert_text(sDraft)
-		self.app.invalidate()
-		self.set_status("Редактирование отменено")
-
 	def open_create_group(self):
 		"""Alt+G: начать ввод названия новой группы в композере."""
 		if self.bCreateGroup:
 			self.cancel_create_group()
+			return
+		if not self.can_open_composer_mode():
 			return
 		self.createGroupDraft = self.composer.text
 		self.composer.buffer.reset()
@@ -921,23 +705,26 @@ class CTerminal:
 
 	def cancel_create_group(self):
 		"""Esc в режиме создания группы: вернуть прежний черновик композера."""
+		self.restore_create_group_draft()
+		self.set_status("Создание группы отменено")
+
+	def restore_create_group_draft(self):
 		self.bCreateGroup = False
 		self.composer.buffer.reset()
 		if self.createGroupDraft:
 			self.composer.buffer.insert_text(self.createGroupDraft)
 		self.createGroupDraft = ""
 		self.app.invalidate()
-		self.set_status("Создание группы отменено")
 
 	async def commit_create_group(self):
 		"""Enter в режиме создания группы: создать группу и открыть её."""
+		if not self.bCreateGroup:
+			return
 		sName = self.composer.text.strip()
 		if not sName:
 			self.set_status("Укажите название группы")
 			return
-		self.bCreateGroup = False
-		self.createGroupDraft = ""
-		self.composer.buffer.reset()
+		self.restore_create_group_draft()
 		self.set_status("Создаю группу…")
 		try:
 			nChatId = await self.backend.create_group(sName)
@@ -1036,6 +823,8 @@ class CTerminal:
 		if self.bJoinGroup:
 			self.cancel_join_group()
 			return
+		if not self.can_open_composer_mode():
+			return
 		self.joinGroupDraft = self.composer.text
 		self.composer.buffer.reset()
 		self.bJoinGroup = True
@@ -1045,23 +834,26 @@ class CTerminal:
 
 	def cancel_join_group(self):
 		"""Esc в режиме вступления: вернуть прежний черновик композера."""
+		self.restore_join_group_draft()
+		self.set_status("Вступление отменено")
+
+	def restore_join_group_draft(self):
 		self.bJoinGroup = False
 		self.composer.buffer.reset()
 		if self.joinGroupDraft:
 			self.composer.buffer.insert_text(self.joinGroupDraft)
 		self.joinGroupDraft = ""
 		self.app.invalidate()
-		self.set_status("Вступление отменено")
 
 	async def commit_join_group(self):
 		"""Enter в режиме вступления: вступить в группу/канал по ссылке."""
+		if not self.bJoinGroup:
+			return
 		sLink = self.composer.text.strip()
 		if not sLink:
 			self.set_status("Укажите ссылку-приглашение")
 			return
-		self.bJoinGroup = False
-		self.joinGroupDraft = ""
-		self.composer.buffer.reset()
+		self.restore_join_group_draft()
 		self.set_status("Вступаю…")
 		try:
 			nChatId = await self.backend.join_group(sLink)
@@ -1157,70 +949,6 @@ class CTerminal:
 			return
 		self.flash(f"Участник {single_line(sName)} удалён")
 
-	def open_schedule_mode(self):
-		"""Alt+S: отложить отправку черновика композера на N минут."""
-		if self.bScheduleMode:
-			self.cancel_schedule_mode()
-			return
-		if not self.composer.text.strip():
-			self.set_status("Сначала напечатайте сообщение")
-			return
-		if self.chatId is None or self.chatId not in self.ready:
-			self.set_status("Выберите чат и дождитесь загрузки истории")
-			return
-		self.scheduleDraftText = self.composer.text
-		self.composer.buffer.reset()
-		self.bScheduleMode = True
-		self.app.layout.focus(self.composer)
-		self.app.invalidate()
-		self.set_status("Задержка (минут): Enter: отправить отложенно · Esc: отмена")
-
-	def cancel_schedule_mode(self):
-		"""Esc в режиме отложенной отправки: вернуть черновик."""
-		self.bScheduleMode = False
-		self.composer.buffer.reset()
-		if self.scheduleDraftText:
-			self.composer.buffer.insert_text(self.scheduleDraftText)
-		self.scheduleDraftText = ""
-		self.app.invalidate()
-		self.set_status("Отложенная отправка отменена")
-
-	async def commit_schedule(self):
-		"""Enter в режиме отложенной отправки: запланировать отправку черновика."""
-		from datetime import timedelta
-		chatId = self.chatId
-		sText = self.scheduleDraftText
-		sMinutes = self.composer.text.strip()
-		self.bScheduleMode = False
-		self.scheduleDraftText = ""
-		self.composer.buffer.reset()
-		if chatId is None or chatId not in self.ready:
-			self.set_status("Выберите чат и дождитесь загрузки истории")
-			return
-		nMinutes = 0
-		if sMinutes:
-			try:
-				nMinutes = int(sMinutes)
-			except ValueError:
-				self.set_status("Задержка должна быть целым числом минут")
-				return
-			if nMinutes <= 0:
-				self.set_status("Задержка должна быть больше нуля минут")
-				return
-		self.flash(f"Отложено на {nMinutes} мин." if nMinutes else "Сообщение отправлено")
-		sendAt = timedelta(minutes=nMinutes) if nMinutes else None
-		try:
-			await self.backend.send(chatId, sText, sendAt=sendAt)
-		except NotImplementedError as error:
-			self.set_status(single_line(error))
-			return
-		except ValueError as error:
-			self.set_status(single_line(error))
-			return
-		except Exception:
-			logger.exception("Не удалось отправить отложенно")
-			self.set_status("Не удалось отправить отложенно. Проверьте соединение.")
-
 	def chat_pick_fragments(self):
 		"""Список чатов для пересылки (пикер Alt+F): выделение текущей строки."""
 		fragments = []
@@ -1313,15 +1041,6 @@ class CTerminal:
 		self.flash(f"Сообщение перенесено в чат {sName}")
 		self.app.invalidate()
 
-	def cancel_reply(self):
-		if self.replyTarget is None:
-			return False
-		self.replyTarget = None
-		self.reactionSelector = None
-		self.render_history()
-		self.set_status("Ответ отменён. Enter: отправить обычное сообщение")
-		return True
-
 	def _image_viewer(self):
 		"""Единая фабрика просмотрщика вложений (картинки/видео/файлы)."""
 		if self.imageViewer is None:
@@ -1343,14 +1062,16 @@ class CTerminal:
 			return
 		if self.thumbnails:
 			self.thumbnails.render(self.history.window, self.history.document, self.thumbnailRows,
-				self.bImagePickerOpen or self.bFilePickerOpen or self.bScriptPickerOpen or self.bThemePickerOpen)
+				self.bImagePickerOpen or self.bFilePickerOpen or self.bScriptPickerOpen or self.bThemePickerOpen
+				or self.bScheduledPickerOpen)
 
 	def any_modal_open(self):
 		return (self.bImagePickerOpen or self.bFilePickerOpen or self.bScriptPickerOpen
-			or self.bThemePickerOpen or self.bHelpPickerOpen or self.bPinnedPickerOpen
+			or self.bThemePickerOpen or self.bHelpPickerOpen or self.bPinnedPickerOpen or self.bScheduledPickerOpen
 			or self.bChatPickerOpen or self.bInvitePickerOpen or self.bRemovePickerOpen)
 
 	def prepare_render(self, app):
+		self.focusSpeech.update(app, self.bWindowFocused)
 		if self.thumbnails:
 			self.thumbnails.clear()
 		size = app.output.get_size()
@@ -1363,73 +1084,6 @@ class CTerminal:
 			app.output.erase_screen()
 			app.output.cursor_goto(1, 1)
 		self.screenSize = size
-
-	def visible_chats(self):
-		sFilter = self.chatFilter.text.strip().lower()
-		if sFilter:
-			return [chat for chat in self.chats.values()
-				if sFilter in chat.title.lower() or (chat.nContactId is not None
-					and sFilter in str(chat.nContactId))]
-		return list(self.chats.values())
-
-	def composer_text_changed(self, buffer):
-		"""Текст поля ввода изменился: кнопка [X] видна только при непустом тексте."""
-		self.app.invalidate()
-
-	def clear_button_fragments(self):
-		"""Кнопка [X] в правом верхнем углу поля ввода: очистка всего текста."""
-		def on_mouse(event):
-			if event.event_type == MouseEventType.MOUSE_UP:
-				self.composer.buffer.reset()
-				self.app.invalidate()
-		return [("", "[X]", on_mouse)]
-
-	def clear_button_width(self):
-		"""Ширина кнопки [X] и её позиция в правом верхнем углу поля ввода.
-
-		Позиция читается из render_info композера на каждом рендере (как меню
-		скриптов), поэтому кнопка следует за полем при росте и ресайзе.
-		"""
-		oInfo = self.composer.window.render_info
-		if oInfo is not None:
-			nLeft = getattr(oInfo, "xpos", getattr(oInfo, "_x_offset", None))
-			nTop = getattr(oInfo, "ypos", getattr(oInfo, "_y_offset", None))
-			nWidth = getattr(oInfo, "window_width", None)
-			if nLeft is not None and nTop is not None and nWidth is not None:
-				self.clearFloat.left = max(1, nLeft + nWidth - 4)
-				self.clearFloat.top = max(1, nTop)
-		return 3
-
-	def new_messages_fragments(self):
-		"""Плашка «↓ Новые сообщения»: появляется, когда история прокручена вверх от конца."""
-		def on_mouse(event):
-			if event.event_type == MouseEventType.MOUSE_UP:
-				self.scroll_to_latest()
-		return [("class:new.messages", " ↓ Новые сообщения — Enter/клик ", on_mouse)]
-
-	def new_messages_width(self):
-		"""Ширина плашки «↓ Новые сообщения» в колонках."""
-		return len(" ↓ Новые сообщения — Enter/клик ") + 1
-
-	def scroll_to_latest(self):
-		"""Прокрутить историю к самому последнему сообщению (клик по плашке)."""
-		self.history.window.vertical_scroll = self.history.document.line_count
-		self.history.window.vertical_scroll_2 = 0
-		self.history.buffer.cursor_position = len(self.history.text)
-		self.bAtHistoryEnd = True
-		self.app.invalidate()
-
-	def scroll_history_start(self):
-		"""Home: прокрутить историю к самому началу."""
-		self.history.window.vertical_scroll = 0
-		self.history.window.vertical_scroll_2 = 0
-		self.history.buffer.cursor_position = 0
-		self.bAtHistoryEnd = False
-		self.app.invalidate()
-
-	def scroll_history_end(self):
-		"""End: прокрутить историю к концу (то же, что клик по плашке)."""
-		self.scroll_to_latest()
 
 	def _footer_label(self, sAction):
 		"""Контекстно-зависимая подпись кнопки футера.
@@ -1582,14 +1236,6 @@ class CTerminal:
 			fragments.append(("class:status.loading", " · " + sBackground))
 		return fragments
 
-	def emoji_visible(self):
-		# На низких окнах строка эмодзи уступает место верхней строке панелей,
-		# иначе раскладка уходит за верхний край терминала.
-		return self.spare_rows() >= 5
-
-	def composer_title_visible(self):
-		return self.nLayoutMode != 2 and self.spare_rows() >= 1
-
 	def footer_click(self, sAction):
 		"""Обработчик клика по элементу нижнего меню — то же, что одноимённая F-клавиша."""
 		def on_mouse(event):
@@ -1627,922 +1273,9 @@ class CTerminal:
 		self.save_theme_config()
 		self.app.invalidate()
 
-	def chat_title(self):
-		chat = self.chats.get(self.chatId)
-		return single_line(chat.title) if chat else "Выберите чат слева"
-
 	def focus_marker(self, oTarget):
 		"""Глиф перед заголовком панели, если она сейчас в фокусе (индикатор фокусной панели)."""
 		return "▸ " if self.app.layout.has_focus(oTarget) else ""
-
-	def chat_title_fragments(self):
-		"""Название чата с линией-разделителем до края панели."""
-		sTitle = self.focus_marker(self.history) + self.chat_title() + " "
-		nWidth = self.app.output.get_size().columns
-		nContent = nWidth - max(8, nWidth // 5) - 2
-		return [("", sTitle, self.toggle_chats), ("", "─" * max(0, nContent - len(sTitle)))]
-
-	def sidebar_title_fragments(self):
-		"""Заголовок списка чатов с линией-разделителем до края панели."""
-		sTitle = self.focus_marker(self.chatWindow) + "Чаты "
-		nContent = max(8, self.app.output.get_size().columns // 5) - 2
-		return [("", sTitle, self.hide_chats), ("", "─" * max(0, nContent - len(sTitle)))]
-
-	def composer_title_fragments(self):
-		"""Заголовок поля ввода: «Сообщение», линия и подсказки клавиш справа.
-
-		Поле ввода лежит на переписке с «заливкой» по бокам (2 колонки)
-		и снизу (1 строка), поэтому линия-заполнитель считается от ширины
-		правой колонки за вычетом подложки и рамок панели.
-		"""
-		nColumns = self.app.output.get_size().columns
-		nContent = max(1, nColumns - max(8, nColumns // 5) - 6)
-		sTitle = self.focus_marker(self.composer) + "Сообщение "
-		sHint = " Enter: отправить · Esc+Enter: новая строка"
-		nFill = nContent - len(sTitle) - len(sHint)
-		if nFill < 2:
-			return [("", sTitle), ("", "─" * max(0, nContent - len(sTitle)))]
-		return [("", sTitle), ("", "─" * nFill), ("", sHint)]
-
-	def toggle_chats(self, event):
-		if event.button == MouseButton.LEFT and event.event_type == MouseEventType.MOUSE_UP:
-			if self.bChatsVisible:
-				self.hide_chats(event)
-			else:
-				self.show_chats(event)
-
-	def hide_chats(self, event):
-		if event.button == MouseButton.LEFT and event.event_type == MouseEventType.MOUSE_UP:
-			self.bChatsVisible = False
-			if self.app.layout.has_focus(self.chatWindow):
-				self.app.layout.focus(self.composer)
-			self.app.invalidate()
-
-	def show_chats(self, event=None):
-		if event is None or (event.button == MouseButton.LEFT and event.event_type == MouseEventType.MOUSE_UP):
-			self.bChatsVisible = True
-			self.app.invalidate()
-
-	def open_chat_filter(self):
-		"""`/` в сайдбаре: открыть поле поиска чата по имени; Enter применяет, Esc очищает."""
-		if not self.bChatsVisible:
-			self.show_chats()
-		self.bChatFilterOpen = True
-		self.app.layout.focus(self.chatFilter)
-		self.chatFilter.buffer.text = ""
-		self.nHighlighted = 0
-		self.app.invalidate()
-
-	def apply_chat_filter(self):
-		"""Enter в поле поиска чата: применить фильтр и вернуться к списку чатов."""
-		chats = self.visible_chats()
-		self.bChatFilterOpen = False
-		if chats:
-			self.nHighlighted = min(max(0, self.nHighlighted), len(chats) - 1)
-			self.spawn(self.open_chat(chats[self.nHighlighted].id))
-		else:
-			self.set_status("Чатов по запросу «%s» не найдено. Esc — очистить фильтр" % self.chatFilter.text.strip())
-		self.app.layout.focus(self.chatControl)
-		self.app.invalidate()
-
-	def clear_chat_filter(self):
-		"""Esc в поле поиска чата: сбросить фильтр и закрыть поле."""
-		self.chatFilter.buffer.text = ""
-		self.bChatFilterOpen = False
-		self.nHighlighted = 0
-		self.app.layout.focus(self.chatControl)
-		self.app.invalidate()
-
-	def history_search_changed(self, buffer):
-		"""Текст поиска по истории изменился: перерисовать историю с фильтром."""
-		self.render_history(bFollowNew=True)
-
-	def open_history_search(self):
-		"""`/` в истории: открыть поле поиска сообщений; фильтр применяется по мере ввода."""
-		self.bHistorySearchOpen = True
-		self.historySearch.buffer.text = ""
-		self.app.layout.focus(self.historySearch)
-		self.app.invalidate()
-
-	def close_history_search(self):
-		"""Esc/Enter в поле поиска истории: закрыть поле и вернуть фокус в историю."""
-		self.bHistorySearchOpen = False
-		self.historySearch.buffer.text = ""
-		self.app.layout.focus(self.history)
-		self.render_history(bFollowNew=True)
-
-	def goto_search_match(self, nDirection):
-		"""Перейти к следующему (1) / предыдущему (-1) совпадению поиска в истории."""
-		aRanges = sorted(self.searchRanges)
-		if not aRanges:
-			self.set_status("Совпадений нет")
-			return
-		nCursor = self.history.buffer.document.cursor_position
-		nTarget = None
-		if nDirection > 0:
-			for nStart, nStop in aRanges:
-				if nStart > nCursor:
-					nTarget = nStart
-					break
-			if nTarget is None:
-				nTarget = aRanges[0][0]
-		else:
-			aPrev = [nStart for nStart, _ in aRanges if nStart < nCursor]
-			nTarget = aPrev[-1] if aPrev else aRanges[-1][0]
-		self.history.buffer.cursor_position = nTarget
-		nRow, _ = self.history.document.translate_index_to_position(nTarget)
-		self.history.window.vertical_scroll, self.history.window.vertical_scroll_2 = nRow, 0
-		self.bAtHistoryEnd = nRow == self.history.document.line_count - 1
-		self.app.invalidate()
-
-	def open_date_filter(self):
-		"""Ctrl+G: открыть поле ввода даты для перехода по истории."""
-		if self.chatId is None:
-			self.set_status("Сначала откройте чат")
-			return
-		self.bDateFilterOpen = True
-		self.dateFilter.buffer.text = ""
-		self.app.layout.focus(self.dateFilter)
-		self.app.invalidate()
-
-	def close_date_filter(self):
-		"""Esc: отменить переход по дате и вернуть фокус в историю."""
-		self.bDateFilterOpen = False
-		self.dateFilter.buffer.text = ""
-		self.app.layout.focus(self.history)
-		self.app.invalidate()
-
-	def _date_to_ts(self, sValue):
-		"""Разобрать дату ДД.ММ.ГГГГ в мс-таймстамп начала дня; None при ошибке."""
-		sChars = [sChar for sChar in sValue if sChar.isdigit()]
-		if len(sChars) != 8:
-			return None
-		nDay = int("".join(sChars[0:2]))
-		nMonth = int("".join(sChars[2:4]))
-		nYear = int("".join(sChars[4:8]))
-		try:
-			dt = datetime(nYear, nMonth, nDay)
-		except ValueError:
-			return None
-		nTs = int(dt.replace(tzinfo=timezone.utc).timestamp() * 1000)
-		return nTs
-
-	async def goto_date(self):
-		"""Enter в поле даты: прокрутить к сообщению не раньше даты; если оно старше
-		загруженной истории — догрузить более ранние сообщения и повторить."""
-		nTarget = self._date_to_ts(self.dateFilter.text)
-		if nTarget is None:
-			self.set_status("Дата введена неверно. Формат: ДД.ММ.ГГГГ")
-			return
-		chatId = self.chatId
-		def find():
-			# Первое сообщение, чей день (или время) не раньше целевой даты.
-			for message in sorted(self.messages.get(chatId, {}).values(), key=lambda item: item.timestamp or 0):
-				if message.timestamp and message.timestamp >= nTarget:
-					return message
-			return None
-		targetMsg = find()
-		nAttempt = 0
-		while targetMsg is None and nAttempt < 4 and chatId in self.ready:
-			nAttempt += 1
-			self.set_status("Загружаю более ранние сообщения…")
-			await self.open_chat(chatId, 50 + nAttempt * 50)
-			if self.chatId != chatId:
-				return
-			targetMsg = find()
-		if targetMsg is None:
-			self.set_status("В загруженной истории нет сообщений с этой даты. F4: загрузить больше.")
-			self.close_date_filter()
-			return
-		self.close_date_filter()
-		self.scroll_to_message(chatId, targetMsg.id)
-		self.set_status(f"Перешёл к {targetMsg.sender or 'сообщению'}")
-
-	def scroll_to_message(self, chatId, messageId):
-		"""Прокрутить историю так, чтобы сообщение messageId оказалось вверху."""
-		sKey = str(messageId)
-		for nStart, nEnd, sChatId, sMessageId in self.senderRanges:
-			if sChatId == chatId and sMessageId == sKey:
-				nRow, _ = self.history.document.translate_index_to_position(nStart)
-				self.history.window.vertical_scroll, self.history.window.vertical_scroll_2 = nRow, 0
-				self.history.buffer.cursor_position = self.history.document.translate_row_col_to_index(nRow, 0)
-				self.bAtHistoryEnd = False
-				self.app.invalidate()
-				return True
-		self.set_status("Сообщение уже убрано из видимой истории. F4: загрузить больше сообщений.")
-		return False
-
-	def chat_preview(self, chat):
-		"""Превью последнего сообщения чата (одна строка, усечённая по ширине сайдбара)."""
-		sPreview = ""
-		dMessages = self.messages.get(chat.id, {})
-		if dMessages:
-			last = max(dMessages.values(), key=lambda message: message.timestamp)
-			# Сообщение без текста (только вложение) — показываем маркер по типу.
-			sText = last.text or ""
-			if not sText and (last.images or last.files):
-				sPreview = "📎 Вложение"
-			elif getattr(last, "sender", "") and last.sender != "Вы":
-				sPreview = f"{last.sender}: {sText}"
-			else:
-				sPreview = sText
-		sPreview = single_line(sPreview)
-		nMax = max(8, self.app.output.get_size().columns // 5) - 2
-		if len(sPreview) > nMax:
-			sPreview = sPreview[:max(1, nMax - 1)] + "…"
-		return sPreview
-
-	def highlighted_line(self):
-		"""Визуальная строка в списке чатов, с которой начинается выделенный чат.
-
-		Совпадает с раскладкой chat_fragments (тех же групп и шапок): каждый чат —
-		строка имени плюс при наличии превью ещё одна; при двух группах между ними
-		идёт строка-заголовок. Служит позицией курсора, чтобы скролл сайдбара
-		удерживал выделенный чат в видимой области.
-		"""
-		chats = self.visible_chats()
-		if not chats:
-			return 0
-		self.nHighlighted = min(self.nHighlighted, len(chats) - 1)
-		highlightedId = chats[self.nHighlighted].id
-		groups = [(sTitle, groupChats) for sTitle, groupChats in self.chat_groups() if groupChats]
-		bShowHeaders = len(groups) > 1
-		line = 0
-		for sTitle, groupChats in groups:
-			if bShowHeaders:
-				line += 1  # строка-заголовок группы
-			for chat in groupChats:
-				if chat.id == highlightedId:
-					return line
-				line += 1  # имя чата
-				if self.chat_preview(chat):
-					line += 1  # строка превью
-		return 0
-
-	def chat_groups(self):
-		"""Разбивает видимые чаты на группы для сайдбара: непрочитанные и остальные."""
-		chats = self.visible_chats()
-		unreadChats = [chat for chat in chats if self.unread[chat.id]]
-		readChats = [chat for chat in chats if not self.unread[chat.id]]
-		return (("Непрочитанные", unreadChats), ("Остальные", readChats))
-
-	def chat_fragments(self):
-		chats = self.visible_chats()
-		if not chats:
-			return [("", "Нет чатов")]
-		self.nHighlighted = min(self.nHighlighted, len(chats) - 1)
-		chatIndexOf = {chat.id: nIndex for nIndex, chat in enumerate(chats)}
-		highlightedId = chats[self.nHighlighted].id
-		groups = [(sTitle, groupChats) for sTitle, groupChats in self.chat_groups() if groupChats]
-		# Заголовки групп показываем только когда есть и непрочитанные, и остальные —
-		# в единственной группе шапка была бы лишним шумом.
-		bShowHeaders = len(groups) > 1
-		fragments = []
-		bFirst = True
-		for sTitle, groupChats in groups:
-			if bShowHeaders:
-				if not bFirst:
-					fragments.append(("", "\n"))
-				bFirst = False
-				fragments.append(("class:group.header", f"— {sTitle} —"))
-			for chat in groupChats:
-				if not bFirst:
-					fragments.append(("", "\n"))
-				bFirst = False
-				nIndex = chatIndexOf[chat.id]
-				sStyle = "class:chat.current" if chat.id == self.chatId else ""
-				if chat.id == highlightedId:
-					sStyle = "class:chat.highlight"
-				sUnread = f"({self.unread[chat.id]}) " if self.unread[chat.id] else ""
-				nAttachments = self.chat_attachment_count(chat.id)
-				sAttachments = f" [📎{nAttachments}]" if nAttachments else ""
-				sPrefix = "› " if chat.id == self.chatId else "  "
-				def on_mouse(event, chatId=chat.id, nRow=nIndex):
-					if event.button == MouseButton.LEFT and event.event_type == MouseEventType.MOUSE_UP:
-						self.nHighlighted = nRow
-						self.spawn(self.open_chat(chatId))
-						return None
-					return NotImplemented
-				fragments.append((sStyle, sPrefix + sUnread + single_line(chat.title) + sAttachments, on_mouse))
-				if chat.nContactId is not None and not self.backend.is_bot(chat.nContactId):
-					# Индикатор после имени, чтобы текст всех чатов начинался с одной колонки.
-					bOnline = self.backend.is_online(chat.nContactId)
-					fragments.append((("class:chat.online" if bOnline else "class:chat.offline"), " ●" if bOnline else " ○", on_mouse))
-				# Превью последнего сообщения — вторая строка чата. Стиль повторяет
-				# строку имени, чтобы выделение/текущий чат охватывал обе строки;
-				# у обычного чата превью приглушено через class:chat.preview.
-				sPreview = self.chat_preview(chat)
-				if sPreview:
-					sPreviewStyle = sStyle if sStyle else "class:chat.preview"
-					# Превью — вторая строка чата: отступ глубже строки имени (имя начинается
-					# с колонки 2), плюс димированный маркер-стрелка, чтобы визуально
-					# отделить текст последнего сообщения от наименования группы/контакта.
-					fragments.append((sPreviewStyle, "\n   » " + sPreview, on_mouse))
-		return fragments
-
-	def chat_attachment_count(self, chatId):
-		"""Число вложений среди сообщений чата (изображения и файлы)."""
-		nCount = 0
-		for message in self.messages.get(chatId, {}).values():
-			nCount += len(getattr(message, "images", ()) or ())
-			nCount += len(getattr(message, "files", ()) or ())
-		return nCount
-
-	def key_bindings(self):
-		bindings = KeyBindings()
-
-		@bindings.add("escape", "[", "I")
-		def window_focused(event):
-			self.bWindowFocused = True
-			self.stop_notification()
-
-		@bindings.add("escape", "[", "O")
-		def window_unfocused(event):
-			self.bWindowFocused = False
-
-		@bindings.add("f7")
-		def show_themes(event):
-			self.show_theme_picker()
-
-		@bindings.add("f10")
-		@bindings.add("c-q")
-		def exit_app(event):
-			event.app.exit()
-
-		@bindings.add("f11")
-		def toggle_reduce_motion(event):
-			self.toggle_reduce_motion()
-
-		@bindings.add("f3")
-		def toggle_chrome(event):
-			self.toggle_layout_mode()
-
-		@bindings.add("tab")
-		def next_panel(event):
-			if self.bFilePickerOpen and event.app.layout.has_focus(self.filePath):
-				if self.filePath.buffer.complete_state:
-					self.filePath.buffer.complete_next()
-				else:
-					self.filePath.buffer.start_completion(select_first=True)
-				return
-			if self.bImagePickerOpen or self.bFilePickerOpen or self.bScriptPickerOpen or self.bThemePickerOpen or self.bChatPickerOpen or self.bInvitePickerOpen or self.bRemovePickerOpen:
-				return
-			# Цикл панелей: композер → сайдбар → история → композер.
-			if event.app.layout.has_focus(self.composer):
-				self.show_chats()
-				event.app.layout.focus(self.chatWindow)
-			elif event.app.layout.has_focus(self.chatWindow):
-				event.app.layout.focus(self.history)
-			else:
-				event.app.layout.focus(self.composer)
-
-		@bindings.add("s-tab")
-		def previous_panel(event):
-			next_panel(event)
-
-		@bindings.add("escape")
-		def focus_chats(event):
-			if self.bHelpPickerOpen:
-				self.close_help()
-				return
-			if self.bThemePickerOpen:
-				self.close_theme_picker()
-				return
-			if self.bChatPickerOpen:
-				self.close_forward_picker()
-				return
-			if self.bInvitePickerOpen:
-				self.close_invite_picker()
-				return
-			if self.bCreateGroup:
-				self.cancel_create_group()
-				return
-			if self.bJoinGroup:
-				self.cancel_join_group()
-				return
-			if self.bScheduleMode:
-				self.cancel_schedule_mode()
-				return
-			if self.bEditing:
-				self.cancel_edit_mode()
-				return
-			if self.cancel_reply():
-				return
-			if self.bFilePickerOpen:
-				self.close_file_picker()
-				return
-			if self.bImagePickerOpen:
-				self.close_image_picker()
-				return
-			if self.bScriptPickerOpen:
-				self.close_script_picker()
-				return
-			if self.bPinnedPickerOpen and self.app.layout.has_focus(self.pinnedControl):
-				self.close_pinned_picker()
-				return
-			self.show_chats()
-			event.app.layout.focus(self.chatWindow)
-
-		@bindings.add("escape", "r", filter=Condition(lambda: not self.bThemePickerOpen))
-		def reply_to_last_message(event):
-			self.reply_to_last()
-
-		@bindings.add("up", filter=has_focus(self.chatControl))
-		def previous_chat(event):
-			self.nHighlighted = max(0, self.nHighlighted - 1)
-
-		@bindings.add("down", filter=has_focus(self.chatControl))
-		def next_chat(event):
-			self.nHighlighted = min(max(0, len(self.visible_chats()) - 1), self.nHighlighted + 1)
-
-		@bindings.add("enter", filter=has_focus(self.chatControl))
-		def select_chat(event):
-			chats = self.visible_chats()
-			if chats:
-				self.spawn(self.open_chat(chats[self.nHighlighted].id))
-
-		@bindings.add("/", filter=has_focus(self.chatControl))
-		@bindings.add("c-f", filter=has_focus(self.chatControl))
-		def open_chat_filter(event):
-			self.open_chat_filter()
-
-		@bindings.add("enter", filter=has_focus(self.chatFilter))
-		def apply_chat_filter(event):
-			self.apply_chat_filter()
-
-		@bindings.add("escape", filter=has_focus(self.chatFilter))
-		def clear_chat_filter(event):
-			self.clear_chat_filter()
-
-		@bindings.add("<any>", filter=has_focus(self.chatControl))
-		def quick_filter_chats(event):
-			# Авто-quick-filter как в fzf/ranger: печать символа на списке чатов
-			# открывает фильтр и вставляет этот символ. Enter/Esc/стрелки/«/»
-			# перехватываются своими более специфичными биндингами выше и сюда
-			# не доходят, поэтому управляющие клавиши здесь не обрабатываем.
-			keys = getattr(event, "key_sequence", None)
-			if not keys:
-				return
-			s = keys[-1].key
-			if len(s) != 1 or not s.isprintable():
-				return
-			if not self.bChatFilterOpen:
-				self.bChatFilterOpen = True
-				self.app.layout.focus(self.chatFilter)
-				self.nHighlighted = 0
-			self.chatFilter.buffer.insert_text(s)
-			self.app.invalidate()
-
-		@bindings.add("/", filter=has_focus(self.history))
-		@bindings.add("c-f", filter=has_focus(self.history))
-		def open_history_search(event):
-			self.open_history_search()
-
-		@bindings.add("enter", filter=has_focus(self.historySearch))
-		@bindings.add("escape", filter=has_focus(self.historySearch))
-		def close_history_search(event):
-			self.close_history_search()
-
-		@bindings.add("c-n", filter=has_focus(self.historySearch))
-		def search_next_match(event):
-			self.goto_search_match(1)
-
-		@bindings.add("c-p", filter=has_focus(self.historySearch))
-		def search_prev_match(event):
-			self.goto_search_match(-1)
-
-		@bindings.add("c-g")
-		def open_date_goto(event):
-			self.open_date_filter()
-
-		@bindings.add("enter", filter=has_focus(self.dateFilter))
-		def apply_date(event):
-			self.spawn(self.goto_date())
-
-		@bindings.add("escape", filter=has_focus(self.dateFilter))
-		def cancel_date(event):
-			self.close_date_filter()
-
-		@bindings.add("enter", filter=has_focus(self.composer) | has_focus(self.history))
-		def send(event):
-			self._enter_send_or_scroll(event)
-
-		@bindings.add("escape", "enter", filter=has_focus(self.composer))
-		def newline(event):
-			self.composer.buffer.insert_text("\n")
-
-		@bindings.add("escape", "[", "9", "9", ";", "6", "u")
-		@bindings.add("escape", "[", "6", "7", ";", "6", "u")
-		@bindings.add("escape", "[", "2", "7", ";", "6", ";", "9", "9", "~")
-		def copy_text(event):
-			self.copy_selection()
-
-		@bindings.add("escape", "c")
-		def copy_last_message_text(event):
-			self.copy_message_text()
-
-		@bindings.add("escape", "d")
-		def delete_last_message(event):
-			self.spawn(self.delete_message())
-
-		@bindings.add("escape", "f")
-		def forward_last_message(event):
-			self.spawn(self.forward_last_message())
-
-		@bindings.add("escape", "m")
-		def mark_open_chat_read(event):
-			self.spawn(self.mark_open_chat_read())
-
-		@bindings.add("escape", "e")
-		def edit_last_message(event):
-			self.open_edit_mode()
-
-		@bindings.add("escape", "g")
-		def create_group(event):
-			self.open_create_group()
-
-		@bindings.add("escape", "j")
-		def join_group(event):
-			self.open_join_group()
-
-		@bindings.add("escape", "i")
-		def invite_user(event):
-			self.spawn(self.show_invite_picker())
-
-		@bindings.add("escape", "k")
-		def remove_member(event):
-			self.spawn(self.show_remove_picker())
-
-		@bindings.add("escape", "s")
-		def schedule_send(event):
-			self.open_schedule_mode()
-
-		@bindings.add("c-c")
-		def clear_input(event):
-			if event.app.current_buffer.selection_state is not None:
-				self.copy_selection()
-				return
-			if self.bImagePickerOpen or self.bFilePickerOpen or self.bScriptPickerOpen or self.bThemePickerOpen or self.bChatPickerOpen or self.bInvitePickerOpen or self.bRemovePickerOpen:
-				return
-			self.composer.buffer.reset()
-
-		@bindings.add("f6")
-		def choose_file(event):
-			self.show_file_picker()
-
-		@bindings.add("enter", filter=has_focus(self.filePath))
-		def attach_selected_file(event):
-			self.spawn(self.attach_file())
-
-		@bindings.add("c-v", filter=has_focus(self.composer))
-		def paste_clipboard(event):
-			self.spawn(self.paste_clipboard())
-
-		@bindings.add("f1")
-		def show_help(event):
-			self.toggle_help()
-
-		@bindings.add("escape", "x", filter=has_focus(self.composer))
-		def remove_attachment(event):
-			if not self.bSending and self.attachmentDrafts.get(self.chatId):
-				self.attachmentDrafts[self.chatId].pop()
-				self.set_status("Последнее вложение убрано. F6: файл · Ctrl+V: буфер обмена")
-
-		@bindings.add("f8")
-		def toggle_online(event):
-			self.spawn(self.toggle_online())
-
-		@bindings.add("f9")
-		def show_scripts(event):
-			self.show_script_picker()
-
-		@bindings.add("up", filter=has_focus(self.scriptControl))
-		def previous_script(event):
-			if self.nScriptIndex >= 2:
-				self.nScriptIndex -= 2
-
-		@bindings.add("down", filter=has_focus(self.scriptControl))
-		def next_script(event):
-			if self.nScriptIndex + 2 < len(self.scriptNames):
-				self.nScriptIndex += 2
-
-		@bindings.add("left", filter=has_focus(self.scriptControl))
-		def previous_script_column(event):
-			if self.nScriptIndex % 2:
-				self.nScriptIndex -= 1
-
-		@bindings.add("right", filter=has_focus(self.scriptControl))
-		def next_script_column(event):
-			if self.nScriptIndex % 2 == 0 and self.nScriptIndex + 1 < len(self.scriptNames):
-				self.nScriptIndex += 1
-
-		@bindings.add("enter", filter=has_focus(self.scriptControl))
-		def run_selected_script(event):
-			self.spawn(self.run_script(self.scriptNames[self.nScriptIndex]))
-
-		@bindings.add("escape", filter=has_focus(self.scriptControl))
-		def close_script_on_escape(event):
-			self.close_script_picker()
-
-		@bindings.add("escape", filter=has_focus(self.helpControl))
-		def close_help_on_escape(event):
-			self.close_help()
-
-		@bindings.add("up", filter=has_focus(self.helpControl))
-		def help_scroll_up(event):
-			self.scroll_help(-1)
-
-		@bindings.add("down", filter=has_focus(self.helpControl))
-		def help_scroll_down(event):
-			self.scroll_help(1)
-
-		@bindings.add("pageup", filter=has_focus(self.helpControl))
-		def help_scroll_page_up(event):
-			self.scroll_help(-max(1, self.help_picker_content_height()))
-
-		@bindings.add("pagedown", filter=has_focus(self.helpControl))
-		def help_scroll_page_down(event):
-			self.scroll_help(max(1, self.help_picker_content_height()))
-
-		@bindings.add("escape", "p")
-		def open_pinned_picker(event):
-			self.show_pinned_picker()
-
-		@bindings.add("up", filter=has_focus(self.pinnedControl))
-		def previous_pinned(event):
-			self.move_pinned_selection(-1)
-
-		@bindings.add("down", filter=has_focus(self.pinnedControl))
-		def next_pinned(event):
-			self.move_pinned_selection(1)
-
-		@bindings.add("enter", filter=has_focus(self.pinnedControl))
-		def choose_pinned(event):
-			self.apply_pinned()
-
-		@bindings.add("escape", filter=has_focus(self.pinnedControl))
-		def close_pinned_on_escape(event):
-			self.close_pinned_picker()
-
-		@bindings.add("up", filter=has_focus(self.chatPickControl))
-		def previous_forward_chat(event):
-			self.move_chat_pick_selection(-1)
-
-		@bindings.add("down", filter=has_focus(self.chatPickControl))
-		def next_forward_chat(event):
-			self.move_chat_pick_selection(1)
-
-		@bindings.add("enter", filter=has_focus(self.chatPickControl))
-		def choose_forward_chat(event):
-			self.choose_forward_target()
-
-		@bindings.add("escape", filter=has_focus(self.chatPickControl))
-		def close_forward_on_escape(event):
-			self.close_forward_picker()
-
-		@bindings.add("up", filter=has_focus(self.inviteControl))
-		def previous_invite_contact(event):
-			self.move_invite_selection(-1)
-
-		@bindings.add("down", filter=has_focus(self.inviteControl))
-		def next_invite_contact(event):
-			self.move_invite_selection(1)
-
-		@bindings.add("enter", filter=has_focus(self.inviteControl))
-		def choose_invite_contact(event):
-			self.spawn(self.invite_selected())
-
-		@bindings.add("escape", filter=has_focus(self.inviteControl))
-		def close_invite_on_escape(event):
-			self.close_invite_picker()
-
-		@bindings.add("up", filter=has_focus(self.removeControl))
-		def previous_remove_member(event):
-			self.move_remove_selection(-1)
-
-		@bindings.add("down", filter=has_focus(self.removeControl))
-		def next_remove_member(event):
-			self.move_remove_selection(1)
-
-		@bindings.add("enter", filter=has_focus(self.removeControl))
-		def choose_remove_member(event):
-			self.spawn(self.remove_selected())
-
-		@bindings.add("escape", filter=has_focus(self.removeControl))
-		def close_remove_on_escape(event):
-			self.close_remove_picker()
-
-		@bindings.add("up", filter=has_focus(self.themeControl))
-		def previous_theme(event):
-			self.move_theme_selection(-1)
-
-		@bindings.add("down", filter=has_focus(self.themeControl))
-		def next_theme(event):
-			self.move_theme_selection(1)
-
-		@bindings.add("left", filter=has_focus(self.themeControl))
-		def dark_theme(event):
-			self.select_theme_mode("dark")
-
-		@bindings.add("right", filter=has_focus(self.themeControl))
-		def light_theme(event):
-			self.select_theme_mode("light")
-
-		@bindings.add("enter", filter=has_focus(self.themeControl))
-		def select_theme(event):
-			self.apply_theme()
-
-		@bindings.add("f2")
-		def show_images(event):
-			self.show_image_picker()
-
-		@bindings.add("up", filter=has_focus(self.imageControl))
-		def previous_image(event):
-			self.nImageIndex = max(0, self.nImageIndex - 1)
-
-		@bindings.add("down", filter=has_focus(self.imageControl))
-		def next_image(event):
-			self.nImageIndex = min(len(self.imageChoices) - 1, self.nImageIndex + 1)
-
-		# Ctrl+P/Ctrl+N — навигация в пикерах (вверх/вниз как у стрелок).
-		pickersFocus = (has_focus(self.themeControl) | has_focus(self.scriptControl)
-			| has_focus(self.pinnedControl) | has_focus(self.chatPickControl) | has_focus(self.imageControl)
-			| has_focus(self.inviteControl) | has_focus(self.removeControl))
-		@bindings.add("c-p", filter=pickersFocus)
-		def picker_prev_ctrl_p(event):
-			if event.app.layout.has_focus(self.themeControl):
-				self.move_theme_selection(-1)
-			elif event.app.layout.has_focus(self.scriptControl):
-				if self.nScriptIndex >= 2:
-					self.nScriptIndex -= 2
-			elif event.app.layout.has_focus(self.pinnedControl):
-				self.move_pinned_selection(-1)
-			elif event.app.layout.has_focus(self.chatPickControl):
-				self.nChatPickIndex = max(0, self.nChatPickIndex - 1)
-			elif event.app.layout.has_focus(self.imageControl):
-				self.nImageIndex = max(0, self.nImageIndex - 1)
-			elif event.app.layout.has_focus(self.inviteControl):
-				self.move_invite_selection(-1)
-			elif event.app.layout.has_focus(self.removeControl):
-				self.move_remove_selection(-1)
-
-		@bindings.add("c-n", filter=pickersFocus)
-		def picker_next_ctrl_n(event):
-			if event.app.layout.has_focus(self.themeControl):
-				self.move_theme_selection(1)
-			elif event.app.layout.has_focus(self.scriptControl):
-				if self.nScriptIndex + 2 < len(self.scriptNames):
-					self.nScriptIndex += 2
-			elif event.app.layout.has_focus(self.pinnedControl):
-				self.move_pinned_selection(1)
-			elif event.app.layout.has_focus(self.chatPickControl):
-				self.nChatPickIndex = min(max(0, len(self.chatList) - 1), self.nChatPickIndex + 1)
-			elif event.app.layout.has_focus(self.imageControl):
-				self.nImageIndex = min(len(self.imageChoices) - 1, self.nImageIndex + 1)
-			elif event.app.layout.has_focus(self.inviteControl):
-				self.move_invite_selection(1)
-			elif event.app.layout.has_focus(self.removeControl):
-				self.move_remove_selection(1)
-
-		@bindings.add("enter", filter=has_focus(self.imageControl))
-		def view_image(event):
-			self.spawn(self.open_image())
-
-		@bindings.add("c-s", filter=has_focus(self.imageControl))
-		def save_image_copy(event):
-			self.spawn(self.save_current_attachment())
-
-		@bindings.add("f5")
-		def refresh(event):
-			self.spawn(self.refresh_chats())
-
-		@bindings.add("f4", filter=Condition(lambda: not self.bThemePickerOpen))
-		def load_history(event):
-			if self.chatId is not None:
-				self.spawn(self.open_chat(self.chatId, 100))
-
-		@bindings.add("pageup")
-		def page_up(event):
-			if self.bThemePickerOpen:
-				self.move_theme_selection(-10)
-				return
-			if self.bImagePickerOpen:
-				self.nImageIndex = max(0, self.nImageIndex - 10)
-				return
-			if event.app.layout.has_focus(self.chatControl):
-				self.nHighlighted = max(0, self.nHighlighted - 10)
-				return
-			event.app.layout.focus(self.history)
-			scroll_page_up(event)
-
-		@bindings.add("pagedown")
-		def page_down(event):
-			if self.bThemePickerOpen:
-				self.move_theme_selection(10)
-				return
-			if self.bImagePickerOpen:
-				self.nImageIndex = min(len(self.imageChoices) - 1, self.nImageIndex + 10)
-				return
-			if event.app.layout.has_focus(self.chatControl):
-				self.nHighlighted = min(max(0, len(self.visible_chats()) - 1), self.nHighlighted + 10)
-				return
-			event.app.layout.focus(self.history)
-			scroll_page_down(event)
-
-		@bindings.add("home", filter=~has_focus(self.composer))
-		def to_start(event):
-			event.app.layout.focus(self.history)
-			self.scroll_history_start()
-
-		@bindings.add("end", filter=~has_focus(self.composer))
-		def to_end(event):
-			event.app.layout.focus(self.history)
-			self.scroll_history_end()
-
-		return bindings
-
-	def attachment_text(self):
-		items = self.attachmentDrafts.get(self.chatId, [])
-		return "Вложения: " + ", ".join(single_line(item.name) for item in items) + " · Alt+X: убрать последнее"
-
-	def show_file_picker(self):
-		if self.bImagePickerOpen or self.bThemePickerOpen or self.bAttaching:
-			return
-		if self.chatId is None:
-			self.set_status("Сначала выберите чат")
-			return
-		self.bFilePickerOpen = True
-		self.pickerPreviousWindow = self.app.layout.current_window
-		self.app.layout.focus(self.filePath)
-		self.app.invalidate()
-
-	def close_file_picker(self):
-		self.bFilePickerOpen = False
-		if self.pickerPreviousWindow in walk(self.app.layout.container, skip_hidden=True):
-			self.app.layout.focus(self.pickerPreviousWindow)
-		else:
-			self.focus_composer()
-		self.pickerPreviousWindow = None
-		self.app.invalidate()
-
-	def stage_image(self, chatId, data=None, sPath=None):
-		if chatId is None:
-			raise ValueError("Сначала выберите чат")
-		if len(self.attachmentDrafts[chatId]) >= 10:
-			raise ValueError("К одному сообщению можно прикрепить до 10 изображений.")
-		if self.outgoing is None:
-			self.outgoing = COutgoingImages()
-		image = self.outgoing.add_path(sPath) if sPath is not None else self.outgoing.add_bytes(data)
-		self.attachmentDrafts[chatId].append(image)
-		self.set_status("Изображение прикреплено. Enter: отправить · F6: ещё файл · Alt+X: убрать")
-
-	def stage_file(self, chatId, sPath):
-		"""Прикрепить не-изображение (видео, документ, архив и т.п.) к сообщению."""
-		if chatId is None:
-			raise ValueError("Сначала выберите чат")
-		if len(self.attachmentDrafts[chatId]) >= 10:
-			raise ValueError("К одному сообщению можно прикрепить до 10 вложений.")
-		pSource = Path(sPath).expanduser().resolve(strict=True)
-		if not pSource.is_file():
-			raise ValueError("Выберите файл.")
-		with pSource.open("rb") as stream:
-			if len(stream.read(1)) == 0:
-				raise ValueError("Файл пуст.")
-		# Видео отправляется как видео-сообщение (pymax Video), остальное — документ.
-		sKind = "video" if pSource.suffix.lower() in VIDEO_EXTENSIONS else "file"
-		attachment = COutgoingFile(pSource, pSource.name, kind=sKind)
-		self.attachmentDrafts[chatId].append(attachment)
-		self.set_status("Видео прикреплено. Enter: отправить · F6: ещё файл · Alt+X: убрать" if sKind == "video"
-			else "Файл прикреплён. Enter: отправить · F6: ещё файл · Alt+X: убрать")
-
-	async def attach_file(self):
-		if self.bAttaching:
-			return
-		sPath = self.filePath.text.strip()
-		# Валидация пути до вложения: сообщаем причину, попап не закрываем.
-		try:
-			pSource = Path(sPath).expanduser().resolve(strict=True)
-			if not pSource.is_file():
-				raise ValueError("Выберите файл.")
-			with pSource.open("rb") as stream:
-				data = stream.read(64)
-		except (ValueError, OSError):
-			self.flash(f"Файл не найден: {sPath}")
-			return
-		if not data:
-			self.flash("Файл пуст")
-			return
-		self.bAttaching = True
-		try:
-			# Изображение прикрепляется как фото, любой другой файл — как вложение-файл.
-			if image_format(data[:32]) in ("png", "jpeg", "gif", "bmp", "webp"):
-				self.stage_image(self.chatId, sPath=sPath)
-			else:
-				self.stage_file(self.chatId, sPath)
-			self.filePath.text = ""
-			self.close_file_picker()
-		finally:
-			self.bAttaching = False
 
 	def copy_to_clipboard(self, sText):
 		"""Скопировать текст в системный буфер (OSC52) и в prompt_toolkit clipboard."""
@@ -2560,24 +1293,6 @@ class CTerminal:
 			return
 		self.copy_to_clipboard(data.text)
 		self.set_status("Выделенный текст скопирован")
-
-	async def paste_clipboard(self):
-		if self.bAttaching:
-			return
-		chatId = self.chatId
-		self.bAttaching = True
-		try:
-			data, bImage = await self.clipboard.read()
-			if bImage:
-				self.stage_image(chatId, data=data)
-			else:
-				sText = safe_text(data.decode("utf-8", errors="replace"))
-				if self.chatId == chatId:
-					self.composer.buffer.insert_text(sText)
-				else:
-					self.drafts[chatId] = self.drafts.get(chatId, "") + sText
-		finally:
-			self.bAttaching = False
 
 	def image_fragments(self):
 		fragments = []
@@ -2667,15 +1382,15 @@ class CTerminal:
 		return fragments
 
 	def show_script_picker(self):
-		"""F9: меню скриптов из scripts/ рядом с приложением (имена без пути и .sh)."""
+		"""F9: меню скриптов (имена без пути и .sh)."""
 		if self.bImagePickerOpen or self.bFilePickerOpen or self.bThemePickerOpen:
 			return
 		if self.bScriptPickerOpen:
 			self.close_script_picker()
 			return
-		scriptsDir = SCRIPTS_DIR
+		scriptsDir = scripts_directory()
 		if not scriptsDir.is_dir():
-			self.set_status(f"Каталог скриптов не найден: {scriptsDir}")
+			self.set_status(f"Каталог скриптов не найден. Поместите исполняемые .sh в {scriptsDir}")
 			return
 		self.scriptNames = sorted(
 			path.stem for path in scriptsDir.glob("*.sh")
@@ -2783,10 +1498,6 @@ class CTerminal:
 			self.close_help()
 		else:
 			self.open_help()
-
-	def focus_composer(self):
-		if not self.bThemePickerOpen:
-			self.app.layout.focus(self.composer)
 
 	def move_theme_selection(self, nDelta):
 		self.nThemeIndex = max(0, min(len(self.themeNames) - 1, self.nThemeIndex + nDelta))
@@ -2897,7 +1608,7 @@ class CTerminal:
 
 	async def run_script(self, sName):
 		"""Выполнить выбранный скрипт и вставить его вывод в поле ввода чата."""
-		sPath = str(SCRIPTS_DIR / (sName + ".sh"))
+		sPath = str(scripts_directory() / (sName + ".sh"))
 		self.close_script_picker()
 		self.set_status(f"Выполняю скрипт {sName}…")
 		# Защита от подмены: если каталог scripts/ доступен на запись другому
@@ -2997,181 +1708,6 @@ class CTerminal:
 		self.pickerPreviousWindow = None
 		self.app.invalidate()
 
-	def scroll_history(self, event):
-		window = self.history.window
-		info = window.render_info
-		if info is None:
-			return NotImplemented
-		nLine, nPart = window.vertical_scroll, window.vertical_scroll_2
-		nHeight = info.get_height_for_line(nLine)
-		if event.event_type == MouseEventType.SCROLL_UP:
-			if nPart:
-				nPart -= 1
-			elif nLine:
-				nLine -= 1
-				nPart = max(0, info.get_height_for_line(nLine) - info.window_height)
-		else:
-			if nPart < max(0, nHeight - info.window_height):
-				nPart += 1
-			elif nLine < info.ui_content.line_count - 1:
-				nLine += 1
-				nPart = 0
-		# Find the start of this wrapped row using the renderer's width calculation.
-		nLow, nHigh = 0, len(self.history.document.lines[nLine])
-		while nLow < nHigh:
-			nMiddle = (nLow + nHigh) // 2
-			nDisplayColumn = self.history.control._last_get_processed_line(nLine).source_to_display(nMiddle)
-			if info.ui_content.get_height_for_line(nLine, info.window_width, window.get_line_prefix, slice_stop=nDisplayColumn) <= nPart:
-				nLow = nMiddle + 1
-			else:
-				nHigh = nMiddle
-		self.history.buffer.cursor_position = self.history.document.translate_row_col_to_index(nLine, nLow)
-		window.vertical_scroll, window.vertical_scroll_2 = nLine, nPart
-		self.bAtHistoryEnd = nLine >= self.history.document.line_count - 1
-		self.app.invalidate()
-		return None
-
-	def click_history(self, nIndex):
-		for nStart, nEnd, chatId, messageId in self.senderRanges:
-			if nStart <= nIndex < nEnd:
-				key = (chatId, messageId)
-				self.reactionSelector = None if self.reactionSelector == key else key
-				self.render_history()
-				return True
-		for nStart, nEnd, chatId, messageId in self.replyButtonRanges:
-			if nStart <= nIndex < nEnd:
-				message = self.messages.get(chatId, {}).get(messageId)
-				if message is not None:
-					self.set_reply_target(message)
-				return True
-		for nStart, nEnd, chatId, messageId, sReaction in self.reactionRanges:
-			if nStart <= nIndex < nEnd:
-				self.reactionSelector = None
-				self.render_history()
-				self.spawn(self.react(chatId, messageId, sReaction))
-				return True
-		for nStart, nEnd, chatId, messageId, nPinnedId in self.pinnedRanges:
-			if nStart <= nIndex < nEnd:
-				self.open_pinned(chatId, nPinnedId)
-				return True
-		for nStart, nEnd, sUrl in self.shareRanges:
-			if nStart <= nIndex < nEnd:
-				self.spawn(self.open_link(sUrl))
-				return True
-		for nStart, nEnd, sUrl in self.linkRanges:
-			if nStart <= nIndex < nEnd:
-				self.spawn(self.open_link(sUrl))
-				return True
-		for nStart, nEnd, file in self.fileRanges:
-			if nStart <= nIndex < nEnd:
-				self.spawn(self.open_attachment(file))
-				return True
-		return self.click_history_image(nIndex)
-
-	async def open_link(self, sUrl):
-		# URL приходит из недоверенного сообщения (текст/SHARE). Допускаем только
-		# http/https с реальным хостом: javascript: и нестандартные схемы не должны
-		# передаваться браузеру/системному обработчику.
-		try:
-			parts = urlsplit(sUrl)
-			bSafe = parts.scheme.lower() in ("http", "https") and bool(parts.hostname)
-		except ValueError:
-			bSafe = False
-		if not bSafe:
-			self.set_status("Ссылка отброшена: не поддерживаемая схема")
-			return
-		if not await asyncio.to_thread(webbrowser.open, sUrl, new=2):
-			raise RuntimeError("Не удалось открыть ссылку в браузере")
-		self.set_status("Ссылка открыта в браузере")
-
-	def collect_pinned(self):
-		"""Собрать закреплённые сообщения открытого чата (по ссылкам pins)."""
-		messages = self.messages.get(self.chatId, {})
-		sOrdered = []
-		for message in messages.values():
-			for nId in message.pins:
-				if str(nId) not in sOrdered:
-					sOrdered.append(str(nId))
-		items = []
-		for sId in sOrdered:
-			oMessage = messages.get(sId)
-			if oMessage is not None:
-				items.append(oMessage)
-		return items
-
-	def pinned_fragments(self):
-		"""Список закреплённых сообщений для панели (выделение текущей строки)."""
-		fragments = []
-		for nIndex, message in enumerate(self.pinnedList):
-			sText = single_line(message.text) if message.text else "(вложение)"
-			sSender = single_line(message.sender) or "Неизвестный отправитель"
-			sStyle = "class:chat.highlight" if nIndex == self.nPinnedIndex else ""
-			fragments.append((sStyle, f"{sSender}: {sText}"))
-		return fragments
-
-	def show_pinned_picker(self):
-		"""Alt+P: открыть панель закреплённых сообщений открытого чата."""
-		if self.bPinnedPickerOpen:
-			self.close_pinned_picker()
-			return
-		if self.chatId is None:
-			self.set_status("Сначала откройте чат")
-			return
-		self.pinnedList = self.collect_pinned()
-		if not self.pinnedList:
-			self.set_status("В загруженной истории этого чата нет закреплённых сообщений")
-			return
-		self.nPinnedIndex = 0
-		self.bPinnedPickerOpen = True
-		self.pinnedPreviousWindow = self.app.layout.current_window
-		self.app.layout.focus(self.pinnedControl)
-		self.app.invalidate()
-
-	def close_pinned_picker(self):
-		"""Закрыть панель закреплённых и вернуть фокус."""
-		self.bPinnedPickerOpen = False
-		if getattr(self, "pinnedPreviousWindow", None) in walk(self.app.layout.container, skip_hidden=True):
-			self.app.layout.focus(self.pinnedPreviousWindow)
-		else:
-			self.focus_composer()
-		self.app.invalidate()
-
-	def move_pinned_selection(self, nDelta):
-		self.nPinnedIndex = max(0, min(len(self.pinnedList) - 1, self.nPinnedIndex + nDelta))
-		self.app.invalidate()
-
-	def apply_pinned(self):
-		"""Enter в панели закреплённых: перейти к выбранному и закрыть панель."""
-		if not self.pinnedList:
-			return
-		message = self.pinnedList[self.nPinnedIndex]
-		self.close_pinned_picker()
-		self.open_pinned(self.chatId, message.id)
-
-	def open_pinned(self, chatId, nPinnedId):
-		"""Перейти к закреплённому сообщению по клику на строку-ссылку."""
-		sPinnedKey = str(nPinnedId)
-		message = self.messages.get(chatId, {}).get(sPinnedKey)
-		if message is None:
-			self.set_status("Закреплённое сообщение не загружено. F4: загрузить больше сообщений.")
-			return
-		for nStart, nEnd, sChatId, sMessageId in self.senderRanges:
-			if sChatId == chatId and sMessageId == sPinnedKey:
-				nRow, _ = self.history.document.translate_index_to_position(nStart)
-				window = self.history.window
-				window.vertical_scroll, window.vertical_scroll_2 = nRow, 0
-				self.history.buffer.cursor_position = self.history.document.translate_row_col_to_index(nRow, 0)
-				self.set_status(f"Закреплённое сообщение от {single_line(message.sender)}")
-				self.app.invalidate()
-				return
-		# Сообщение есть в истории, но отрендерено не было — это не должно
-		# случаться (рендер покрывает всю историю), но оставляем статус.
-		self.set_status("Закреплённое сообщение не найдено. F4: загрузить больше сообщений.")
-
-	async def react(self, chatId, messageId, sReaction):
-		await self.backend.react(chatId, messageId, sReaction)
-		self.set_status("Реакции обновлены")
-
 	async def toggle_online(self):
 		"""F8: показать/скрыть статус «в сети» (только личный аккаунт)."""
 		try:
@@ -3185,13 +1721,6 @@ class CTerminal:
 			return
 		self.bOnlineStatus = not self.bOnlineStatus
 		self.set_status("Статус «в сети»: включён" if self.bOnlineStatus else "Статус «в сети»: выключен")
-
-	def click_history_image(self, nIndex):
-		for nStart, nEnd, image in self.imageRanges + self.thumbnailRanges:
-			if nStart <= nIndex < nEnd:
-				self.spawn(self.open_image(image))
-				return True
-		return False
 
 	async def open_image(self, image=None):
 		if self.bOpeningImage:
@@ -3282,16 +1811,6 @@ class CTerminal:
 		pSaved = await viewer.download_file(sUrl, sName)
 		self.set_status(f"Сохранено: {pSaved}")
 
-	def spawn(self, coroutine):
-		async def guarded():
-			try:
-				await coroutine
-			except Exception as error:
-				logging.getLogger(__name__).exception("Ошибка фоновой операции %s", getattr(coroutine, "__qualname__", type(coroutine).__name__))
-				sLog = f" · Лог: {get_log_path()}" if get_log_path() else ""
-				self.set_status(f"Ошибка: {single_line(error)}{sLog}")
-		return self.app.create_background_task(guarded())
-
 	def show_error(self, sText=""):
 		if self.errorTimer:
 			self.errorTimer.cancel()
@@ -3308,37 +1827,6 @@ class CTerminal:
 		self.sErrorText = ""
 		self.errorTimer = None
 		self.app.invalidate()
-
-	async def watch_errors(self, revision):
-		while True:
-			current = get_error_revision()
-			if current != revision and current is not None:
-				self.show_error(get_error_text())
-			revision = current
-			await asyncio.sleep(ERROR_POLL_SECONDS)
-
-	async def watch_presence(self):
-		"""Периодический опрос присутствия контактов в фоне (не блокирует UI).
-
-		Основное обновление — push-события NOTIF_PRESENCE; опрос страхует
-		пропущенные события (например, после переподключения).
-		Первое срабатывание — сразу, чтобы список обновился без F5.
-		"""
-		while True:
-			# Разовый сбой опроса (обрыв/глюк сети, временный сбой внутреннего
-			# API и т.п.) не должен глушить фоновую задачу навсегда: логируем
-			# с трассировкой и продолжаем следующий цикл. Сон вынесен из try,
-			# чтобы штатная отмена задачи (CancelledError) всегда пробрасывалась
-			# и задача завершалась корректно в finally.
-			try:
-				userIds = [chat.nContactId for chat in self.chats.values()
-					if chat.nContactId is not None and not self.backend.is_bot(chat.nContactId)]
-				if userIds:
-					await self.backend.refresh_presence(userIds)
-					self.app.invalidate()
-			except Exception:
-				logger.exception("Неожиданная ошибка опроса присутствия контактов")
-			await asyncio.sleep(PRESENCE_POLL_SECONDS)
 
 	def set_status(self, sText):
 		self.sStatus = sText
@@ -3370,442 +1858,3 @@ class CTerminal:
 			self.transientTimer = None
 		self.sTransient = ""
 		self.app.invalidate()
-
-	def remember(self, chatId, messages):
-		for message in messages:
-			self.messages[chatId][message.id] = message
-			key = (chatId, message.id)
-			self.seenMessages[key] = None
-			self.seenMessages.move_to_end(key)
-			while len(self.seenMessages) > 2000:
-				self.seenMessages.popitem(last=False)
-		ordered = sorted(self.messages[chatId].values(), key=lambda message: message.timestamp)
-		self.messages[chatId] = {message.id: message for message in ordered[-500:]}
-
-	def render_history(self, bScrollToEnd=False, bFollowNew=False):
-		messages = self.messages.get(self.chatId, {})
-		cell = self.thumbnails.cell_size() if self.thumbnails else None
-		# Поиск по истории: показывать только сообщения, содержащие запрос.
-		sSearch = self.historySearch.text.strip() if self.bHistorySearchOpen else ""
-		messagesView = messages.values()
-		if sSearch:
-			sQuery = sSearch.lower()
-			messagesView = [message for message in messagesView
-				if message.text and sQuery in message.text.lower()]
-		layout = build_history(
-			messagesView,
-			column_width=lambda image: self.thumbnails.columns(image, cell) if self.thumbnails else 0,
-			bThumbnails=bool(self.thumbnails),
-			bLoading=self.chatId in self.loading,
-			nThumbnailWidth=self.nThumbnailWidth,
-			reactionSelector=self.reactionSelector,
-			sSearch=sSearch.lower() if sSearch else "")
-		self.imageRanges = layout.imageRanges
-		self.thumbnailRanges = layout.thumbnailRanges
-		self.thumbnailRows = layout.thumbnailRows
-		self.fileRanges = layout.fileRanges
-		self.senderRanges = layout.senderRanges
-		self.linkRanges = layout.linkRanges
-		self.shareRanges = layout.shareRanges
-		self.reactionRanges = layout.reactionRanges
-		self.ownReactionRanges = layout.ownReactionRanges
-		self.replyLineRanges = layout.replyLineRanges
-		self.replyButtonRanges = layout.replyButtonRanges
-		self.pinnedRanges = layout.pinnedRanges
-		self.searchRanges = layout.searchRanges
-		sText = layout.text
-		nPosition = self.history.buffer.cursor_position
-		bAtEnd = nPosition == len(self.history.text)
-		# При принудительном скролле (send/первое открытие) всегда идём в конец.
-		# При новом сообщении (bFollowNew) вниз — только если пользователь уже
-		# внизу: если он прокрутил историю вверх, не вырываем строку из-под
-		# чтения (задача 12); иначе сохраняем позицию.
-		if bAtEnd or (bScrollToEnd and not bFollowNew):
-			nPosition = len(sText)
-		else:
-			nPosition = min(nPosition, len(sText))
-		# Плашка «↓ Новые сообщения» видна, когда пользователь прокрутил
-		# историю вверх от конца (задача 23).
-		self.bAtHistoryEnd = nPosition == len(sText)
-		self.history.buffer.set_document(Document(sText, nPosition), bypass_readonly=True)
-		self.app.invalidate()
-
-	def on_peer_typing(self, pair):
-		"""Собеседник печатает: показать в статусной строке для открытого чата.
-
-		«печатает…» — временный статус: сбрасывается по таймауту или при своей
-		активности (собственный статус печатания показывать незачем).
-		"""
-		chatId, userId = pair
-		if chatId != self.chatId:
-			return
-		if userId == self.myUserId:
-			# Своя активность — снимаем индикатор «Собеседник печатает…».
-			self.typingStatusGen += 1
-			if self.typingStatusTask is not None:
-				self.typingStatusTask.cancel()
-				self.typingStatusTask = None
-			if self.sStatus == "Собеседник печатает…":
-				self.set_status("")
-			return
-		self.set_status("Собеседник печатает…")
-		self.typingStatusGen += 1
-		nGeneration = self.typingStatusGen
-		if self.typingStatusTask is not None:
-			self.typingStatusTask.cancel()
-		self.typingStatusTask = self.app.create_background_task(self._clear_typing_status(nGeneration))
-
-	async def _clear_typing_status(self, nGeneration):
-		"""Через короткую задержку снимает статус «печатает…», если поколение не устарело."""
-		await asyncio.sleep(TYPING_TIMEOUT_SECONDS)
-		if nGeneration != self.typingStatusGen:
-			return  # появилось более новое «печатает…» — не сбиваем
-		self.typingStatusTask = None
-		self.set_status("")
-
-	def on_peer_read(self, pair):
-		"""Входящее чтение: мы прочитали открытый чат — снять непрочитанность."""
-		chatId, userId = pair
-		if userId == self.myUserId and chatId == self.chatId and self.unread.get(chatId):
-			self.unread[chatId] = 0
-			self.app.invalidate()
-
-	def on_peer_edit(self, pair):
-		"""Входящее редактирование: обновить текст сообщения в кэше."""
-		chatId, message = pair
-		messages = self.messages.get(chatId)
-		if messages is not None and message.id in messages:
-			messages[message.id] = message
-		if chatId == self.chatId:
-			self.render_history()
-		else:
-			self.app.invalidate()
-
-	def on_peer_delete(self, pair):
-		"""Входящее удаление: убрать удалённые сообщения из кэша."""
-		chatId, messageIds = pair
-		messages = self.messages.get(chatId)
-		for messageId in messageIds:
-			if messages is not None:
-				messages.pop(str(messageId), None)
-		if chatId == self.chatId:
-			self.render_history()
-		else:
-			self.app.invalidate()
-
-	def terminal_sequence(self, sSequence):
-		self.app.output.write_raw(sSequence)
-		self.app.output.flush()
-
-	def start_notifications(self):
-		if os.environ.get("KITTY_WINDOW_ID") and isinstance(self.app.output, Vt100_Output):
-			self.bKittyMapping = True
-			self.terminal_sequence("\x1b]1337;SetUserVar=max_term=MQ==\x07")
-		if isinstance(self.app.output, Vt100_Output) and os.environ.get("TERM") != "dumb":
-			self.bWindowFocused = True
-			self.bFocusReporting = True
-			self.terminal_sequence("\x1b[?1004s\x1b[?1004h")
-		self.spawn(self.initialize())
-
-	def stop_notification(self):
-		if self.notificationTask is not None:
-			self.notificationTask.cancel()
-			self.notificationTask = None
-		# Инвалидируем все незавершённые поколения мигания: устаревшие задачи в finally
-		# не должны писать \x1b[?5r (сброс) после того, как мы вернули обычный экран.
-		self.nFlashGeneration += 1
-		if self.bWindowFlashing:
-			self.bWindowFlashing = False
-			self.terminal_sequence("\x1b[?5r")
-
-	def toggle_reduce_motion(self):
-		"""Переключить режим «меньше движения» (F11): уменьшение миганий/анимаций."""
-		self.bReduceMotion = not self.bReduceMotion
-		self.save_theme_config()
-		self.set_status("Режим «меньше движения» включён (мигание окна отключено)" if self.bReduceMotion
-			else "Режим «меньше движения» выключен (мигание окна включено)")
-
-	async def system_notify(self, sTitle, sBody):
-		"""Десктоп-уведомление через notify-send (в фоне, не блокирует UI)."""
-		if not shutil.which("notify-send"):
-			return
-		try:
-			proc = await asyncio.create_subprocess_exec(
-				"notify-send", "--app-name", "max-term", sTitle, sBody,
-				stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
-				stderr=asyncio.subprocess.DEVNULL)
-			await asyncio.wait_for(proc.wait(), 5)
-		except (asyncio.TimeoutError, OSError):
-			# Нехватка notify-send/демона не должна ломать приём сообщений.
-			pass
-
-	async def flash_window(self):
-		# Версия-счётчик запуска: при каждом старте мигания увеличиваем и запоминаем
-		# свой номер. Устаревшие задачи (отменённые/перезапущенные) в finally не пишут
-		# сброс реверс-видео \x1b[?5r после старта нового мигания — иначе может
-		# залипнуть реверс-видео (гонка при быстрой смене фокуса).
-		self.nFlashGeneration += 1
-		nGen = self.nFlashGeneration
-		try:
-			self.bWindowFlashing = True
-			if not self.bReduceMotion:
-				# Save DECSCNM so a pre-existing reverse-video mode is restored.
-				self.terminal_sequence("\x1b[?5s")
-			self.app.output.bell()
-			if self.bReduceMotion:
-				# Режим «меньше движения»: только звонок, без мигания экрана.
-				return
-			loop = asyncio.get_running_loop()
-			dStart = loop.time()
-			for nStep in range(8):
-				if nGen != self.nFlashGeneration:
-					return   # запущено более новое мигание — не пишем управляющие коды
-				self.terminal_sequence("\x1b[?5h" if nStep % 2 == 0 else "\x1b[?5l")
-				await asyncio.sleep(max(0, dStart + (nStep + 1) / 8 - loop.time()))
-		finally:
-			# Сбрасываем реверс-видео, только если это последнее запущенное мигание:
-			# устаревшая (отменённая) задача не должна перебивать новое мигание.
-			if nGen == self.nFlashGeneration:
-				if self.notificationTask is asyncio.current_task():
-					self.notificationTask = None
-				if self.bWindowFlashing:
-					self.bWindowFlashing = False
-					if not self.bReduceMotion:
-						self.terminal_sequence("\x1b[?5r")
-
-	async def receive(self, message):
-		bNew = (message.chatId, message.id) not in self.seenMessages and message.id not in self.messages.get(message.chatId, {})
-		if bNew and message.sender != "Вы" and self.bFocusReporting and not self.bWindowFocused and self.app.is_running and self.notificationTask is None:
-			self.notificationTask = self.app.create_background_task(self.flash_window())
-			# Системный уведомитель: короткая строка о входящем сообщении.
-			chat = self.chats.get(message.chatId)
-			sChat = single_line(chat.title if chat else f"Чат {message.chatId}")
-			sTitle = f"max-term · {sChat}"
-			sBody = single_line(f"{message.sender}: {(message.text or '').strip()}")[:120] or "Новое сообщение"
-			self.app.create_background_task(self.system_notify(sTitle, sBody))
-		self.remember(message.chatId, [message])
-		self.chats.setdefault(message.chatId, CChat(message.chatId, f"Чат {message.chatId}"))
-		if bNew and message.sender != "Вы":
-			visible = self.visible_chats()
-			highlightedId = visible[self.nHighlighted].id if 0 <= self.nHighlighted < len(visible) else None
-			chat = self.chats[message.chatId]
-			# Переупорядочиваем in-place (move_to_end), а не пересоздаём dict
-			# целиком: итерирующие self.chats сопрограммы между await не должны
-			# увидеть разрывную картину старой/новой вставки.
-			self.chats.move_to_end(message.chatId, last=False)
-			self.nHighlighted = next((nIndex for nIndex, item in enumerate(self.visible_chats()) if item.id == highlightedId), 0)
-		if message.chatId == self.chatId:
-			self.render_history(bNew, bFollowNew=True)
-		elif bNew:
-			self.unread[message.chatId] += 1
-		self.app.invalidate()
-
-	async def refresh_chats(self):
-		if self.bRefreshing:
-			return
-		self.bRefreshing = True
-		self.set_status("Обновление списка чатов…")
-		try:
-			chats = await self.backend.list_chats()
-			# Заменяем список целиком: чаты, которых больше нет на сервере
-			# (удалены/потерян доступ), убираем из сайдбара. Мерж через
-			# .update() оставлял бы их навсегда, а open_chat по такому чату
-			# падал бы с «Чат не найден».
-			self.chats = OrderedDict((chat.id, chat) for chat in chats)
-			self.set_status(f"Чатов: {len(self.chats)} · Выберите чат слева")
-			userIds = [chat.nContactId for chat in chats if chat.nContactId]
-			if userIds:
-				async def load_presence():
-					await self.backend.refresh_presence(userIds)
-					self.app.invalidate()
-				self.spawn(load_presence())
-		finally:
-			self.bRefreshing = False
-
-	async def open_chat(self, chatId, nCount=50, bScrollToEnd=None):
-		if chatId not in self.chats:
-			raise ValueError("Чат не найден")
-		# Первым открытием считаем переключение на другой чат. Повторный вызов
-		# на уже открытый чат (например F4 — догрузка истории) происходит при
-		# том же chatId, и тогда автопрокрутку вниз включать нельзя: пользователь
-		# мог прокрутить историю вверх и позиция чтения не должна сбрасываться.
-		# Параметр bScrollToEnd=None — авто (вниз только при первом открытии);
-		# True/False задают принудительно.
-		bFirstOpen = self.chatId != chatId
-		bScroll = bFirstOpen if bScrollToEnd is None else bScrollToEnd
-		if bFirstOpen:
-			self.reactionSelector = None
-			self.replyTarget = None
-			# Режим редактирования привязан к чату: при переключении сбрасываем,
-			# чтобы не «залип» редактирование сообщения другого чата.
-			self.bEditing = False
-			self.editChatId = None
-			self.editMessageId = None
-			self.editClearedDraft = ""
-			# Режим отложенной отправки тоже привязан к чату — сбрасываем при переключении.
-			self.bScheduleMode = False
-			self.scheduleDraftText = ""
-			# Режим вступления по ссылке и пикер участников — тоже привязаны к превью-состоянию.
-			if self.bJoinGroup:
-				self.cancel_join_group()
-			if self.bRemovePickerOpen:
-				self.close_remove_picker()
-			if self.chatId is not None:
-				self.drafts[self.chatId] = self.composer.text
-			self.chatId = chatId
-			self.composer.text = self.drafts.get(chatId, "")
-			self.composer.buffer.cursor_position = len(self.composer.text)
-		if chatId in self.loading:
-			self.render_history(bScroll)
-			self.focus_composer()
-			return
-		self.loading.add(chatId)
-		self.render_history(bScroll)
-		self.focus_composer()
-		self.set_status("Загрузка истории…")
-		try:
-			messages = await self.backend.history(chatId, nCount)
-			self.remember(chatId, messages)
-			self.ready.add(chatId)
-			if self.chatId == chatId:
-				self.unread[chatId] = 0
-				self.set_status("Готово · Enter: отправить сообщение")
-		finally:
-			self.loading.discard(chatId)
-			if self.chatId == chatId:
-				self.render_history(bScroll)
-
-	def _enter_send_or_scroll(self, event):
-		"""Enter из композера отправляет; из прокрученной вверх истории —
-		сначала сбрасывает прокрутку к последним сообщениям (защита от
-		случайной отправки при чтении старых сообщений)."""
-		if not self.bAtHistoryEnd and event.app.layout.has_focus(self.history):
-			self.scroll_history_end()
-			event.app.layout.focus(self.composer)
-			return
-		event.app.layout.focus(self.composer)
-		if self.bEditing:
-			self.spawn(self.edit_current_message())
-		elif self.bCreateGroup:
-			self.spawn(self.commit_create_group())
-		elif self.bJoinGroup:
-			self.spawn(self.commit_join_group())
-		elif self.bScheduleMode:
-			self.spawn(self.commit_schedule())
-		else:
-			self.spawn(self.send_message())
-
-	async def send_message(self):
-		if self.bAttaching:
-			self.set_status("Дождитесь прикрепления изображения и нажмите Enter")
-			return
-		chatId = self.chatId
-		sText = self.composer.text
-		attachments = tuple(self.attachmentDrafts.get(chatId, []))
-		if (not sText.strip() and not attachments) or self.bSending:
-			return
-		if chatId is None or chatId not in self.ready or chatId in self.loading:
-			self.set_status("Выберите чат и дождитесь загрузки истории")
-			return
-		self.bSending = True
-		self.set_status("Отправка…")
-		try:
-			replyTarget = self.replyTarget
-			if attachments:
-				await self.backend.send(chatId, sText, attachments=attachments, replyTo=replyTarget.id if replyTarget is not None else None)
-			else:
-				await self.backend.send(chatId, sText, replyTo=replyTarget.id if replyTarget is not None else None)
-			self.attachmentDrafts[chatId] = [item for item in self.attachmentDrafts.get(chatId, []) if item not in attachments]
-			if self.chatId == chatId:
-				if replyTarget is not None:
-					self.replyTarget = None
-				self.render_history(True)
-			if self.chatId == chatId and self.composer.text == sText:
-				self.composer.buffer.reset()
-			elif self.drafts.get(chatId) == sText:
-				self.drafts[chatId] = ""
-			self.set_status("Ответ отправлен" if replyTarget is not None else "Сообщение отправлено")
-		finally:
-			self.bSending = False
-
-	async def initialize(self):
-		await self.refresh_chats()
-		if self.chats:
-			await self.open_chat(next(iter(self.chats)))
-
-	def connection_changed(self, bConnected, sText):
-		self.set_status(sText)
-		if not bConnected:
-			self.ready.clear()
-		elif self.app.is_running:
-			self.spawn(self.restore_chat())
-
-	async def restore_chat(self):
-		await self.refresh_chats()
-		# После переподключения история перезагружается заново с сервера —
-		# это фактически новое открытие чата (self.ready сброшен в
-		# connection_changed), поэтому корректно начать чтение со свежих
-		# сообщений: явно указываем автопрокрутку вниз.
-		if self.chatId in self.chats:
-			await self.open_chat(self.chatId, bScrollToEnd=True)
-		elif self.chats:
-			await self.open_chat(next(iter(self.chats)), bScrollToEnd=True)
-
-	async def run(self):
-		self.errorTask = asyncio.create_task(self.watch_errors(get_error_revision()))
-		self.presenceTask = asyncio.create_task(self.watch_presence())
-		try:
-			if hasattr(self.backend, "presenceCallback"):
-				self.backend.presenceCallback = lambda userId: self.app.invalidate()
-			if hasattr(self.backend, "typingCallback"):
-				self.backend.typingCallback = self.on_peer_typing
-			if hasattr(self.backend, "readCallback"):
-				self.backend.readCallback = self.on_peer_read
-			if hasattr(self.backend, "editCallback"):
-				self.backend.editCallback = self.on_peer_edit
-			if hasattr(self.backend, "deleteCallback"):
-				self.backend.deleteCallback = self.on_peer_delete
-			if hasattr(self.backend, "set_connection_handler"):
-				self.backend.set_connection_handler(self.connection_changed)
-			await self.backend.connect(self.receive)
-			self.myUserId = getattr(self.backend, "myUserId", None)
-			with patch_stdout():
-				await self.app.run_async(pre_run=self.start_notifications)
-		finally:
-			if self.errorTask:
-				self.errorTask.cancel()
-				try:
-					await self.errorTask
-				except asyncio.CancelledError:
-					pass
-				self.errorTask = None
-			if self.presenceTask:
-				self.presenceTask.cancel()
-				try:
-					await self.presenceTask
-				except asyncio.CancelledError:
-					pass
-				self.presenceTask = None
-			if self.errorTimer:
-				self.errorTimer.cancel()
-			self.hide_error()
-			if self.transientTimer:
-				self.transientTimer.cancel()
-				self.transientTimer = None
-			self.sTransient = ""
-			self.stop_notification()
-			if self.bKittyMapping:
-				self.bKittyMapping = False
-				self.terminal_sequence("\x1b]1337;SetUserVar=max_term\x07")
-			if self.bFocusReporting:
-				self.bFocusReporting = False
-				self.terminal_sequence("\x1b[?1004r")
-			try:
-				await self.backend.close()
-			finally:
-				if self.thumbnails:
-					self.thumbnails.close()
-				if self.imageViewer:
-					self.imageViewer.close()
-				if self.outgoing:
-					self.outgoing.close()
