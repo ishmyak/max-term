@@ -138,6 +138,7 @@ class CBotBackend(CBackendBase):
 		for nChatId in list(self.chats):
 			chat = await self.request("GET", f"/chats/{nChatId}")
 			self.chats[nChatId].title = chat.get("title") or f"Диалог {nChatId}"
+			self.chats[nChatId].bChannel = chat.get("type") == "channel"
 		return list(self.chats.values())
 
 	async def history(self, chatId, nCount=30):

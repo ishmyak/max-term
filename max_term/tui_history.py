@@ -54,12 +54,16 @@ class CReactionProcessor(Processor):
 	def apply_transformation(self, ti):
 		nOffset = ti.document.translate_row_col_to_index(ti.lineno, 0)
 		nEnd = nOffset + len(ti.document.lines[ti.lineno])
+		nStart, nStop = self.terminal.historyMessageRanges.get(self.terminal.selectedMessage, (0, 0))
+		sSelected = " class:history.selected" if nStart < nEnd and nStop > nOffset else ""
 		ranges = [(nStart, nStop) for nStart, nStop in self.terminal.ownReactionRanges if nStart < nEnd and nStop > nOffset]
 		links = [(nStart, nStop) for nStart, nStop, sUrl in self.terminal.linkRanges if nStart < nEnd and nStop > nOffset]
 		shares = [(nStart, nStop) for nStart, nStop, sUrl in self.terminal.shareRanges if nStart < nEnd and nStop > nOffset]
 		replies = [(nStart, nStop) for nStart, nStop, *_ in self.terminal.replyLineRanges if nStart < nEnd and nStop > nOffset]
 		pins = [(nStart, nStop) for nStart, nStop, *_ in self.terminal.pinnedRanges if nStart < nEnd and nStop > nOffset]
 		search = [(nStart, nStop) for nStart, nStop in self.terminal.searchRanges if nStart < nEnd and nStop > nOffset]
+		meta = [(nStart, nStop, sClass) for nStart, nStop, sClass in self.terminal.historyMetaRanges
+			if nStart < nEnd and nStop > nOffset]
 		fragments = []
 		sourceToDisplay = []
 		displayToSource = []
@@ -74,7 +78,8 @@ class CReactionProcessor(Processor):
 				bReply = any(nStart <= nOffset < nStop for nStart, nStop in replies)
 				bPin = any(nStart <= nOffset < nStop for nStart, nStop in pins)
 				bSearch = any(nStart <= nOffset < nStop for nStart, nStop in search)
-				fragments.append((sStyle + (" class:reaction.own" if bOwn else "") + (" class:reply" if bReply else "") + (" class:pin" if bPin else "") + (" class:search.hit" if bSearch else "") + (" class:link" if (bLink or bShare) else ""), sDisplay))
+				sMeta = next((sClass for nStart, nStop, sClass in meta if nStart <= nOffset < nStop), "")
+				fragments.append((sStyle + sSelected + sMeta + (" class:reaction.own" if bOwn else "") + (" class:reply" if bReply else "") + (" class:pin" if bPin else "") + (" class:search.hit" if bSearch else "") + (" class:link" if (bLink or bShare) else ""), sDisplay))
 				displayToSource.extend([nSource] * len(sDisplay))
 				nSource += 1
 				nOffset += 1
@@ -127,7 +132,7 @@ class CHistory:
 
 	def new_messages_width(self):
 		"""Ширина плашки «↓ Новые сообщения» в колонках."""
-		return len(" ↓ Новые сообщения — Enter/клик ") + 1
+		return min(max(1, self.conversation_width() - 1), len(" ↓ Новые сообщения — Enter/клик ") + 1)
 
 	def scroll_to_latest(self):
 		"""Прокрутить историю к самому последнему сообщению (клик по плашке)."""
@@ -154,11 +159,9 @@ class CHistory:
 		return single_line(chat.title) if chat else "Выберите чат слева"
 
 	def chat_title_fragments(self):
-		"""Название чата с линией-разделителем до края панели."""
+		"""Название активного чата, щелчок переключает видимость списка."""
 		sTitle = self.focus_marker(self.history) + self.chat_title() + " "
-		nWidth = self.app.output.get_size().columns
-		nContent = nWidth - max(8, nWidth // 5) - 2
-		return [("", sTitle, self.toggle_chats), ("", "─" * max(0, nContent - len(sTitle)))]
+		return [("", sTitle, self.toggle_chats)]
 
 	def history_search_changed(self, buffer):
 		"""Текст поиска по истории изменился: перерисовать историю с фильтром."""
@@ -348,7 +351,22 @@ class CHistory:
 			if nStart <= nIndex < nEnd:
 				self.spawn(self.open_attachment(file))
 				return True
-		return self.click_history_image(nIndex)
+		return self.click_history_image(nIndex) or self.select_history_message(nIndex)
+
+	def select_history_message(self, nIndex):
+		for key, (nStart, nEnd) in self.historyMessageRanges.items():
+			if nStart <= nIndex <= nEnd:
+				self.selectedMessage = key
+				self.app.invalidate()
+				return True
+		return False
+
+	def action_message(self):
+		messages = self.messages.get(self.chatId, {})
+		if self.selectedMessage is not None:
+			chatId, messageId = self.selectedMessage
+			return messages.get(messageId) if chatId == self.chatId else None
+		return max(messages.values(), key=lambda item: item.timestamp, default=None)
 
 	async def open_link(self, sUrl):
 		# URL приходит из недоверенного сообщения (текст/SHARE). Допускаем только
@@ -473,11 +491,10 @@ class CHistory:
 			return
 		try:
 			if bPin:
-				messages = self.messages.get(chatId)
-				if not messages:
-					self.set_status("Дождитесь загрузки сообщений")
+				message = self.action_message()
+				if message is None:
+					self.set_status("Сообщение для закрепления недоступно")
 					return
-				message = max(messages.values(), key=lambda item: item.timestamp)
 				await self.backend.pin_message(chatId, message.id)
 			else:
 				await self.backend.unpin_message(chatId)
@@ -569,6 +586,13 @@ class CHistory:
 		ordered = sorted(self.messages[chatId].values(), key=lambda message: message.timestamp)
 		self.messages[chatId] = {message.id: message for message in ordered[-500:]}
 
+	def history_line_prefix(self, nRow, nWrap):
+		if self.nLayoutMode != 2 or (self.screenSize is not None and self.screenSize.columns < 20):
+			return ""
+		if nRow in self.historyIndentedRows or (nWrap and nRow in self.historyMessageRows):
+			return " " * 6
+		return ""
+
 	def render_history(self, bScrollToEnd=False, bFollowNew=False):
 		messages = self.messages.get(self.chatId, {})
 		cell = self.thumbnails.cell_size() if self.thumbnails else None
@@ -586,7 +610,12 @@ class CHistory:
 			bLoading=self.chatId in self.loading,
 			nThumbnailWidth=self.nThumbnailWidth,
 			reactionSelector=self.reactionSelector,
-			sSearch=sSearch.lower() if sSearch else "")
+			sSearch=sSearch.lower() if sSearch else "",
+			bChannel=bool(getattr(self.chats.get(self.chatId), "bChannel", False)))
+		self.historyMetaRanges = layout.metaRanges
+		self.historyMessageRanges = layout.messageRanges
+		self.historyMessageRows = layout.messageRows
+		self.historyIndentedRows = layout.indentedRows
 		self.imageRanges = layout.imageRanges
 		self.thumbnailRanges = layout.thumbnailRanges
 		self.thumbnailRows = layout.thumbnailRows
@@ -722,6 +751,7 @@ class CHistory:
 			if self.bScheduledPickerOpen:
 				self.close_scheduled_picker()
 			self.reactionSelector = None
+			self.selectedMessage = None
 			self.replyTarget = None
 			# Режим редактирования привязан к чату: при переключении сбрасываем,
 			# чтобы не «залип» редактирование сообщения другого чата.
@@ -757,7 +787,7 @@ class CHistory:
 			self.ready.add(chatId)
 			if self.chatId == chatId:
 				self.unread[chatId] = 0
-				self.set_status("Готово · Enter: отправить сообщение")
+				self.set_status("")
 		finally:
 			self.loading.discard(chatId)
 			if self.chatId == chatId:

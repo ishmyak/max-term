@@ -72,6 +72,8 @@ class CTerminalTasks:
 		self.app.output.flush()
 
 	def start_notifications(self):
+		if self.app.is_running:
+			self.app.create_background_task(self.animate_sidebar_titles())
 		if os.environ.get("KITTY_WINDOW_ID") and isinstance(self.app.output, Vt100_Output):
 			self.bKittyMapping = True
 			self.terminal_sequence("\x1b]1337;SetUserVar=max_term=MQ==\x07")

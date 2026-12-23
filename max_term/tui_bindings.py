@@ -103,6 +103,10 @@ class CTerminalBindings:
 				return
 			if self.cancel_reply():
 				return
+			if event.app.layout.has_focus(self.history) and self.selectedMessage is not None:
+				self.selectedMessage = None
+				self.app.invalidate()
+				return
 			if self.bFilePickerOpen:
 				self.close_file_picker()
 				return
@@ -119,8 +123,8 @@ class CTerminalBindings:
 			event.app.layout.focus(self.chatWindow)
 
 		@bindings.add("escape", "r", filter=Condition(lambda: not self.bThemePickerOpen))
-		def reply_to_last_message(event):
-			self.reply_to_last()
+		def reply_to_message(event):
+			self.reply_to_message()
 
 		@bindings.add("up", filter=has_focus(self.chatControl))
 		def previous_chat(event):
@@ -216,20 +220,34 @@ class CTerminalBindings:
 		def copy_last_message_text(event):
 			self.copy_message_text()
 
+		@bindings.add(" ", filter=has_focus(self.history))
+		def select_message(event):
+			self.select_history_message(self.history.buffer.cursor_position)
+
 		@bindings.add("escape", "d")
-		def delete_last_message(event):
-			self.spawn(self.delete_message())
+		def confirm_delete_message(event):
+			self.confirm_delete_message()
+
+		@bindings.add("escape", filter=has_focus(self.deleteControl))
+		def cancel_delete_message(event):
+			self.close_delete_confirmation()
+
+		@bindings.add("enter", filter=has_focus(self.deleteControl))
+		def delete_message(event):
+			message = self.close_delete_confirmation()
+			if message is not None:
+				self.spawn(self.delete_message(message))
 
 		@bindings.add("escape", "f")
-		def forward_last_message(event):
-			self.spawn(self.forward_last_message())
+		def forward_message(event):
+			self.spawn(self.open_forward_picker())
 
 		@bindings.add("escape", "m")
 		def mark_open_chat_read(event):
 			self.spawn(self.mark_open_chat_read())
 
 		@bindings.add("escape", "e")
-		def edit_last_message(event):
+		def edit_message(event):
 			self.open_edit_mode()
 
 		@bindings.add("escape", "g")
@@ -372,7 +390,7 @@ class CTerminalBindings:
 			self.spawn(self.load_pinned_picker())
 
 		@bindings.add("escape", "b", filter=Condition(lambda: not self.any_modal_open()))
-		def pin_latest_message(event):
+		def pin_message(event):
 			self.spawn(self.change_pin(True))
 
 		@bindings.add("escape", "u", filter=Condition(lambda: not self.any_modal_open()))

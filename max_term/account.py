@@ -629,7 +629,7 @@ class CAccountBackend(CBackendBase):
 				contacts = [userId for userId in chat.participants if userId != self.myUserId and userId not in self.botIds]
 				if len(contacts) == 1:
 					nContactId = contacts[0]
-			result.append(CChat(chat.id, sTitle or f"Диалог {chat.id}", nContactId))
+			result.append(CChat(chat.id, sTitle or f"Диалог {chat.id}", nContactId, chat.type == "CHANNEL"))
 		return result
 
 	async def load_names(self, userIds):

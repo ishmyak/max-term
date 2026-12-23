@@ -67,6 +67,68 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		await self.terminal.receive(CMessage("hidden", 4, "Иван", "Другой чат"))
 		self.assertEqual(self.terminal.visible_chats()[self.terminal.nHighlighted].id, 2)
 
+	async def test_selected_message_actions_keep_target_after_incoming_message(self):
+		terminal = self.terminal
+		await terminal.open_chat(1)
+		selected = CMessage("choice", 1, "Вы", "Строка\nПродолжение", 1000)
+		await terminal.receive(selected)
+		self.assertTrue(terminal.click_history(terminal.history.text.index("Продолжение")))
+		await terminal.receive(CMessage("incoming", 1, "Иван", "Новое", 2000))
+		terminal.reply_to_message()
+		self.assertEqual(terminal.replyTarget.id, "choice")
+		terminal.cancel_reply()
+		terminal.open_edit_mode()
+		self.assertEqual(terminal.editMessageId, "choice")
+		terminal.cancel_edit_mode()
+		self.backend.pin_message = AsyncMock()
+		await terminal.change_pin(True)
+		self.backend.pin_message.assert_awaited_once_with(1, "choice")
+		await terminal.open_forward_picker()
+		await terminal.receive(CMessage("incoming2", 1, "Иван", "Ещё", 3000))
+		self.backend.forward_message = AsyncMock()
+		terminal.choose_forward_target()
+		for _ in range(5):
+			await asyncio.sleep(0)
+		self.backend.forward_message.assert_awaited_once_with(1, "choice", terminal.chatList[0].id)
+		terminal.on_peer_delete((1, ["choice"]))
+		self.assertIsNone(terminal.action_message())
+
+	async def test_keyboard_selection_and_delete_confirmation(self):
+		with create_pipe_input() as input:
+			backend = CDemoBackend()
+			backend.delete_message = AsyncMock()
+			terminal = CTerminal(backend, "test", input=input, output=CScreenOutput())
+			task = asyncio.create_task(terminal.run())
+
+			async def wait_until(predicate):
+				for _ in range(150):
+					if predicate():
+						return
+					await asyncio.sleep(.01)
+				self.fail("Не удалось дождаться изменения интерфейса")
+
+			try:
+				await wait_until(lambda: 1 in terminal.ready)
+				await terminal.receive(CMessage("choice", 1, "Иван", "Цель удаления", 1000))
+				terminal.app.layout.focus(terminal.history)
+				terminal.history.buffer.cursor_position = terminal.history.text.index("Цель удаления")
+				input.send_text(" \x1bd")
+				await wait_until(lambda: terminal.deleteConfirmation is not None)
+				self.assertEqual(terminal.selectedMessage, (1, "choice"))
+				self.assertIn("для себя\nЦель удаления", terminal.delete_confirmation_text())
+				backend.delete_message.assert_not_awaited()
+				input.send_text("\x1b")
+				await wait_until(lambda: terminal.deleteConfirmation is None)
+				backend.delete_message.assert_not_awaited()
+				await terminal.receive(CMessage("incoming", 1, "Вы", "Новое", 2000))
+				input.send_text("\x1bd\r")
+				await wait_until(lambda: backend.delete_message.await_count == 1)
+				backend.delete_message.assert_awaited_once_with(1, "choice", True)
+				self.assertIn("incoming", terminal.messages[1])
+			finally:
+				input.send_text("\x11")
+				await asyncio.wait_for(task, 2)
+
 	async def test_send_requires_loaded_chat(self):
 		self.terminal.composer.text = "Не отправляй"
 		await self.terminal.send_message()
@@ -425,7 +487,7 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		fragments = self.terminal.footer_fragments()
 		sText = "".join(fragment[1] for fragment in fragments)
 		self.assertIn("F1: справка", sText)
-		self.assertIn("F2: архив", sText)
+		self.assertIn("F2: вложения", sText)
 		self.assertIn("F8: статус", sText)
 		self.assertIn("F9: скрипты", sText)
 		self.assertIn("F7: темы", sText)
@@ -471,11 +533,11 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 	async def test_composer_grows_with_text_up_to_half_window_and_back(self):
 		oWindow = self.terminal.composer.window
 		nHalf = self.terminal.app.output.get_size().rows // 2
-		# Пустое поле — минимум (две строки), не растягивается.
+		# Пустое поле — минимум (одна строка), не растягивается.
 		oDim = oWindow.preferred_height(100, 24)
-		self.assertEqual(oDim.min, 2)
-		self.assertEqual(oDim.preferred, 2)
-		self.assertEqual(oDim.max, 2)
+		self.assertEqual(oDim.min, 1)
+		self.assertEqual(oDim.preferred, 1)
+		self.assertEqual(oDim.max, 1)
 		# Рост по мере набора: preferred следует за числом строк контента.
 		self.terminal.composer.buffer.text = "первая\nвторая\nтретья"
 		oDim = oWindow.preferred_height(100, 24)
@@ -490,8 +552,8 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		# высота сжимается обратно к минимуму.
 		self.terminal.composer.buffer.reset()
 		oDim = oWindow.preferred_height(100, 24)
-		self.assertEqual(oDim.preferred, 2)
-		self.assertEqual(oDim.max, 2)
+		self.assertEqual(oDim.preferred, 1)
+		self.assertEqual(oDim.max, 1)
 
 	async def test_composer_height_limit_follows_terminal_resize(self):
 		oWindow = self.terminal.composer.window
@@ -504,8 +566,8 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		with patch("prompt_toolkit.output.DummyOutput.get_size",
 				return_value=Size(columns=100, rows=3)):
 			oDim = oWindow.preferred_height(100, 3)
-			self.assertEqual(oDim.preferred, 2)
-			self.assertEqual(oDim.max, 2)
+			self.assertEqual(oDim.preferred, 1)
+			self.assertEqual(oDim.max, 1)
 
 	async def test_footer_shows_green_dot_when_online_status_enabled(self):
 		self.terminal.bOnlineStatus = True
@@ -747,13 +809,13 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.terminal.scriptFloat.left = 2
 		self.terminal.scriptFloat.top = 6
 		self.terminal.script_picker_width()
-		self.assertEqual(self.terminal.scriptFloat.top, 24 - self.terminal.script_picker_height() - 1)
-		self.assertEqual(self.terminal.scriptFloat.left, 20)
+		self.assertEqual(self.terminal.scriptFloat.top, 24 - self.terminal.script_picker_height() - 2)
+		self.assertEqual(self.terminal.scriptFloat.left, 19)
 		# Поле ввода двигается (раскладка/ресайз) — меню следует за ним.
 		oWindow.render_info = SimpleNamespace(xpos=12, ypos=30)
 		self.terminal.script_picker_width()
-		self.assertEqual(self.terminal.scriptFloat.top, 30 - self.terminal.script_picker_height() - 1)
-		self.assertEqual(self.terminal.scriptFloat.left, 12)
+		self.assertEqual(self.terminal.scriptFloat.top, 30 - self.terminal.script_picker_height() - 2)
+		self.assertEqual(self.terminal.scriptFloat.left, 11)
 		# Без данных рендера (первая отрисовка) позиция не ломается.
 		oWindow.render_info = None
 		self.terminal.scriptFloat.left = 2
@@ -768,17 +830,17 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		oWindow.render_info = SimpleNamespace(xpos=5, ypos=3)
 		self.terminal.scriptNames = ["deploy"]
 		self.terminal.script_picker_width()
-		self.assertEqual(self.terminal.scriptFloat.top, 1)
-		self.assertEqual(self.terminal.scriptFloat.left, 5)
+		self.assertEqual(self.terminal.scriptFloat.top, 0)
+		self.assertEqual(self.terminal.scriptFloat.left, 4)
 		# Поле ввода у правого края (терминал 80 колонок): меню не обрезается.
 		oWindow.render_info = SimpleNamespace(xpos=70, ypos=24)
 		self.terminal.script_picker_width()
-		self.assertEqual(self.terminal.scriptFloat.left, 80 - SCRIPT_PICKER_MAX_WIDTH - 1)
+		self.assertEqual(self.terminal.scriptFloat.left, 80 - SCRIPT_PICKER_MAX_WIDTH - 2)
 
 	async def test_footer_items_are_clickable_with_mouse(self):
 		fragments = self.terminal.footer_fragments()
 		handlers = {fragment[1].strip(): fragment[2] for fragment in fragments if len(fragment) > 2}
-		for sLabel in ("F2: архив", "F3: панели", "F6: файл", "F4: 100 сообщений",
+		for sLabel in ("F2: вложения", "F3: панели", "F6: файл", "F4: 100 сообщений",
 				"F5: обновить", "F8: статус", "F9: скрипты"):
 			self.assertIn(sLabel, handlers, sLabel)
 		self.terminal.spawn = MagicMock(side_effect=lambda coroutine: coroutine.close())
@@ -795,7 +857,7 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 			handlers[sLabel](MouseEvent(position=Point(0, 0), event_type=MouseEventType.MOUSE_UP,
 				button=MouseButton.LEFT, modifiers=frozenset()))
 
-		click("F2: архив")
+		click("F2: вложения")
 		self.terminal.show_image_picker.assert_called_once()
 		click("F3: панели")
 		self.terminal.toggle_layout_mode.assert_called_once()
@@ -833,7 +895,7 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 
 	async def test_footer_click_ignores_press_and_move_waiting_for_release(self):
 		fragments = self.terminal.footer_fragments()
-		oHandler = next(fragment[2] for fragment in fragments if len(fragment) > 2 and fragment[1].strip() == "F2: архив")
+		oHandler = next(fragment[2] for fragment in fragments if len(fragment) > 2 and fragment[1].strip() == "F2: вложения")
 		self.terminal.show_image_picker = MagicMock()
 		oPress = MouseEvent(position=Point(0, 0), event_type=MouseEventType.MOUSE_DOWN,
 			button=MouseButton.LEFT, modifiers=frozenset())
@@ -889,9 +951,9 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.assertIn(APP_VERSION, HELP_TITLE)
 		self.assertRegex(APP_VERSION, r"^\d{4}\.\d{2}\.\d{2}\.\d+$")
 		self.assertIn("Справка", HELP_TITLE)
-		# Версия соответствует установленному пакету.
-		import importlib.metadata as meta
-		self.assertEqual(APP_VERSION, meta.version("max-term"))
+		# Исходники и wheel используют один источник версии.
+		from max_term import __version__
+		self.assertEqual(APP_VERSION, __version__)
 
 	async def test_footer_help_and_reduce_motion_clicks(self):
 		fragments = self.terminal.footer_fragments()
@@ -1075,11 +1137,20 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.backend.is_online = lambda userId: userId == 5
 		fragments = self.terminal.chat_fragments()
 		sText = "".join(fragment[1] for fragment in fragments)
-		self.assertIn("Избранное (демо) ●", sText)
-		self.assertIn("Команда MAX Term (демо) ○", sText)
+		self.assertIn("Избранн… ●", sText)
+		self.assertIn("Команда… ○", sText)
 		styles = [fragment[0] for fragment in fragments]
-		self.assertIn("class:chat.online", styles)
-		self.assertIn("class:chat.offline", styles)
+		self.assertTrue(any("class:chat.online" in style.split() for style in styles))
+		self.assertTrue(any("class:chat.offline" in style.split() for style in styles))
+
+	async def test_sidebar_width_stops_growing_on_wide_terminals(self):
+		output = CScreenOutput()
+		self.terminal.app.output = output
+		for columns, expected in ((40, 9), (100, 17), (168, 29), (240, 29)):
+			with self.subTest(columns=columns):
+				output.nColumns = columns
+				self.assertEqual(self.terminal.sidebar_width(), expected)
+				self.assertEqual(self.terminal.leftPane.preferred_width(columns).preferred, expected)
 
 	async def test_chat_fragments_align_titles_at_same_column(self):
 		self.backend.chats[1].nContactId = 9
@@ -1090,8 +1161,8 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		# Имя первого (без точки) и второго (с точкой) чатов начинаются одинаково: "  " + название.
 		lines = sText.split("\n")
 		self.assertEqual(len(lines), 2)
-		self.assertTrue(lines[0].startswith("  Избранное (демо)"))
-		self.assertTrue(lines[1].startswith("  Команда MAX Term (демо)"))
+		self.assertTrue(lines[0].startswith("▏ Избран"))
+		self.assertTrue(lines[1].startswith("  Команд"))
 
 	async def test_chat_fragments_hide_dot_for_bot_contacts(self):
 		self.backend.chats[0].nContactId = 5
@@ -1108,9 +1179,8 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.assertNotIn("●", sText)
 		self.assertNotIn("○", sText)
 
-	async def test_chat_fragments_show_attachment_count(self):
+	async def test_chat_fragments_hide_attachment_count(self):
 		from max_term.model import CFileAttachment, CImage
-		# Чат 1 («Избранное»): 2 вложения (1 изображение + 1 файл); чат 2: без вложений.
 		self.terminal.chatId = None
 		self.terminal.messages[1] = {
 			"1": CMessage("1", 1, "Иван", "Картинка", images=[CImage("https://x/a.png")]),
@@ -1120,9 +1190,9 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.terminal.messages[2] = {"4": CMessage("4", 2, "Иван", "Только текст")}
 		fragments = self.terminal.chat_fragments()
 		sText = "".join(fragment[1] for fragment in fragments)
-		self.assertIn("Избранное (демо) [📎2]", sText)
-		self.assertIn("Команда MAX Term (демо)", sText)
-		self.assertNotIn("📎", sText.split("Команда MAX Term")[1])
+		self.assertIn("Избранное…", sText)
+		self.assertIn("Команда M…", sText)
+		self.assertNotIn("📎", sText)
 
 	async def test_chat_fragments_dot_click_opens_chat(self):
 		self.backend.chats[0].nContactId = 5
@@ -1132,63 +1202,37 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		sDot[2](MouseEvent(position=Point(0, 0), event_type=MouseEventType.MOUSE_UP, button=MouseButton.LEFT, modifiers=frozenset()))
 		self.assertEqual(self.terminal.nHighlighted, 0)
 
-	async def test_chat_fragments_preview_shows_last_message_text(self):
-		# nHighlighted=1, чтобы первый чат не был выделен и его превью получило
-		# приглушённый стиль class:chat.preview. Текст короткий, чтобы не упираться
-		# в ширину сайдбара теста (80-колоночный DummyOutput → nMax≈14).
-		self.terminal.nHighlighted = 1
-		self.terminal.messages[1] = {
-			"a": CMessage("a", 1, "Иван", "раннее"),
-			"b": CMessage("b", 1, "Мария", "тест", 1000),
-		}
-		fragments = self.terminal.chat_fragments()
-		sText = "".join(fragment[1] for fragment in fragments)
-		# Имя чата и превью последнего сообщения присутствуют во второй строке.
-		self.assertIn("Избранное (демо)", sText)
-		self.assertIn("Мария: тест", sText)
-		# Превью отделено от имени: маркер-стрелка и отступ глубже строки имени.
-		sPreview = next(fragment[1] for fragment in fragments if "Мария: тест" in fragment[1])
-		self.assertTrue(sPreview.startswith("\n   » "))
-		self.assertIn("class:chat.preview", [fragment[0] for fragment in fragments])
-
-	async def test_chat_fragments_preview_for_own_message_omits_sender(self):
-		self.terminal.messages[1] = {"own": CMessage("own", 1, "Вы", "мое слово")}
-		fragments = self.terminal.chat_fragments()
-		sText = "".join(fragment[1] for fragment in fragments)
-		self.assertIn("мое слово", sText)
-		self.assertNotIn("Вы: мое слово", sText)
-
-	async def test_chat_fragments_preview_omitted_without_messages(self):
-		self.terminal.messages.clear()
-		fragments = self.terminal.chat_fragments()
-		sText = "".join(fragment[1] for fragment in fragments)
-		# Без сообщений чат занимает только одну строку — нет второй строки превью.
-		self.assertEqual(len(sText.split("\n")), 2)
-
-	async def test_chat_fragments_preview_truncated_to_sidebar_width(self):
-		self.terminal.messages[1] = {"a": CMessage("a", 1, "Иван", "Очень" * 30)}
-		fragments = self.terminal.chat_fragments()
-		sPreview = next(fragment[1] for fragment in fragments if fragment[1].startswith("\n   » "))
-		self.assertTrue(sPreview.endswith("…"))
-
-	async def test_chat_fragments_preview_marker_for_attachments_only(self):
-		self.terminal.messages[1] = {"img": CMessage("img", 1, "Иван", "",
+	async def test_chat_fragments_show_one_line_per_chat_in_all_layouts(self):
+		self.terminal.messages[1] = {"a": CMessage("a", 1, "Иван", "Текст сообщения",
 			images=[CImage("https://x/a.png")])}
-		fragments = self.terminal.chat_fragments()
-		sText = "".join(fragment[1] for fragment in fragments)
-		self.assertIn("📎 Вложение", sText)
+		self.terminal.nHighlighted = 1
+		for mode in range(3):
+			with self.subTest(mode=mode):
+				self.terminal.nLayoutMode = mode
+				text = "".join(fragment[1] for fragment in self.terminal.chat_fragments())
+				self.assertEqual(len(text.splitlines()), 2)
+				self.assertNotIn("Текст сообщения", text)
+				self.assertNotIn("📎", text)
+				self.assertEqual(self.terminal.highlighted_line(), 1)
 
-	async def test_chat_sidebar_highlighted_line_tracks_previews(self):
-		# Выделенная строка = имя + превью у предыдущих чатов + разделители.
-		self.terminal.messages[1] = {"a": CMessage("a", 1, "Иван", "первый превью")}
-		self.terminal.nHighlighted = 1
-		self.assertEqual(self.terminal.highlighted_line(), 2)
-		self.terminal.nHighlighted = 0
-		self.assertEqual(self.terminal.highlighted_line(), 0)
-		# Без превью чат занимает одну строку + разделитель.
-		self.terminal.messages.clear()
-		self.terminal.nHighlighted = 1
-		self.assertEqual(self.terminal.highlighted_line(), 1)
+	async def test_channel_history_hides_unknown_author_and_keeps_links_and_reactions(self):
+		await self.terminal.open_chat(1)
+		message = CMessage("post", 1, "Неизвестный отправитель", "Текст https://example.org", reactions={"👍": 2})
+		self.terminal.messages[1] = {message.id: message}
+		self.terminal.chats[1].bChannel = True
+		self.terminal.reactionSelector = (1, message.id)
+		self.terminal.render_history()
+		text = self.terminal.history.text
+		self.assertNotIn("Неизвестный отправитель", text)
+		start, end, _, _ = self.terminal.senderRanges[0]
+		self.assertEqual(text[start:end], "--:--")
+		start, end, url = self.terminal.linkRanges[0]
+		self.assertEqual(text[start:end], url)
+		start, end, _ = self.terminal.historyMetaRanges[-1]
+		self.assertEqual(text[start:end], "👍 2")
+		self.terminal.chats[1].bChannel = False
+		self.terminal.render_history()
+		self.assertIn("Неизвестный отправитель:", self.terminal.history.text)
 
 	async def test_chat_sidebar_page_up_down_moves_highlight_without_leaving_focus(self):
 		from collections import OrderedDict
@@ -1217,11 +1261,11 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 
 	async def test_chat_sidebar_scrolls_highlighted_chat_into_view(self):
 		# Позиция курсора окна сайдбара соответствует визуальной строке выделенного
-		# чата, с учётом превью и разделителей — фон скролла удерживает строку в поле.
+		# чата — скролл удерживает эту строку в поле.
 		self.terminal.messages[1] = {"a": CMessage("a", 1, "Иван", "превью 1")}
 		self.terminal.messages[2] = {"b": CMessage("b", 2, "Пётр", "превью 2")}
 		self.terminal.nHighlighted = 1
-		self.assertEqual(self.terminal.chatControl.get_cursor_position(), Point(0, 2))
+		self.assertEqual(self.terminal.chatControl.get_cursor_position(), Point(0, 1))
 		self.terminal.nHighlighted = 0
 		self.assertEqual(self.terminal.chatControl.get_cursor_position(), Point(0, 0))
 
@@ -1233,13 +1277,13 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		sText = "".join(fragment[1] for fragment in fragments)
 		lines = sText.split("\n")
 		self.assertEqual(lines[0], "— Непрочитанные —")
-		self.assertIn("(3) Команда MAX Term (демо)", lines[1])
+		self.assertIn("(3) Коман…", lines[1])
 		self.assertEqual(lines[2], "— Остальные —")
-		self.assertTrue(lines[3].startswith("  Избранное (демо)"))
+		self.assertTrue(lines[3].startswith("▏ Избран"))
 		styles = [fragment[0] for fragment in fragments]
 		self.assertIn("class:group.header", styles)
 		# Мышь по чату во второй группе открывает правильный чат.
-		callback = next(fragment[2] for fragment in fragments if "Избранное" in fragment[1])
+		callback = next(fragment[2] for fragment in fragments if "Избранное…" in fragment[1])
 		callback(MouseEvent(position=Point(0, 0), event_type=MouseEventType.MOUSE_UP,
 			button=MouseButton.LEFT, modifiers=frozenset()))
 		self.assertEqual(self.terminal.nHighlighted, 0)
@@ -1251,7 +1295,7 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		fragments = self.terminal.chat_fragments()
 		sText = "".join(fragment[1] for fragment in fragments)
 		self.assertNotIn("—", sText.split("\n")[0])
-		self.assertEqual(sText.split("\n")[0], "  Избранное (демо)")
+		self.assertEqual(sText.split("\n")[0], "▏ Избранное…")
 
 	async def test_watch_presence_polls_contacts_periodically(self):
 		self.backend.chats[0].nContactId = 5
@@ -1550,8 +1594,7 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.terminal.app.layout.focus(self.terminal.composer)
 		self.assertEqual(self.terminal.focus_marker(self.terminal.composer), "▸ ")
 		self.assertEqual(self.terminal.focus_marker(self.terminal.chatWindow), "")
-		sComposer = self.terminal.composer_title_fragments()[0][1]
-		self.assertTrue(sComposer.startswith("▸ Сообщение "))
+		self.assertEqual(self.terminal.composer_rail_style(), "class:composer.rail.focus")
 		sSidebar = "".join(f[1] for f in self.terminal.sidebar_title_fragments())
 		self.assertFalse(sSidebar.startswith("▸ Чаты"))
 		sChat = "".join(f[1] for f in self.terminal.chat_title_fragments())
@@ -1559,6 +1602,7 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		# Переключаем фокус на список чатов — маркер переезжает.
 		self.terminal.app.layout.focus(self.terminal.chatWindow)
 		self.assertEqual(self.terminal.focus_marker(self.terminal.chatWindow), "▸ ")
+		self.assertEqual(self.terminal.composer_rail_style(), "class:composer.rail")
 		sSidebar = "".join(f[1] for f in self.terminal.sidebar_title_fragments())
 		self.assertTrue(sSidebar.startswith("▸ Чаты"))
 
@@ -2521,6 +2565,55 @@ class CScreenOutput(DummyOutput):
 
 
 class CScreenTests(unittest.IsolatedAsyncioTestCase):
+	async def test_help_themes_and_scripts_clear_only_one_cell_around_popup(self):
+		with create_pipe_input() as input, tempfile.TemporaryDirectory() as directory, \
+				patch("max_term.tui.SCRIPTS_DIR", Path(directory)):
+			(Path(directory) / "sample.sh").touch()
+			output = CScreenOutput()
+			terminal = CTerminal(CDemoBackend(), "test", input=input, output=output)
+			task = asyncio.create_task(terminal.run())
+
+			async def wait_until(predicate):
+				for _ in range(200):
+					if predicate():
+						return
+					await asyncio.sleep(.01)
+				self.fail("Popup was not rendered")
+
+			def cells():
+				screen = terminal.app.renderer.last_rendered_screen
+				return {(y, x): screen.data_buffer[y][x] for y in range(output.nRows) for x in range(output.nColumns)}
+
+			try:
+				await wait_until(lambda: 1 in terminal.ready and terminal.app.renderer.last_rendered_screen is not None)
+				for columns, rows in ((100, 30), (70, 18), (40, 15)):
+					output.nColumns, output.nRows = columns, rows
+					nRender = terminal.app.render_counter
+					terminal.app._on_resize()
+					await wait_until(lambda: terminal.app.render_counter > nRender)
+					for key, flag in (("\x1bOP", "bHelpPickerOpen"), ("\x1b[18~", "bThemePickerOpen"),
+							("\x1b[20~", "bScriptPickerOpen")):
+						with self.subTest(flag=flag, columns=columns):
+							before = cells()
+							input.send_text(key)
+							await wait_until(lambda: getattr(terminal, flag) and terminal.popup_regions())
+							(left, top, right, bottom), = terminal.popup_regions()
+							during = cells()
+							for (y, x), cell in during.items():
+								if left <= x < right and top <= y < bottom:
+									if x in (left, right - 1) or y in (top, bottom - 1):
+										self.assertEqual(cell.char, " ")
+									elif y == top + 1:
+										self.assertEqual(cell.char, "─")
+								elif "class:composer.rail.focus" not in before[y, x].style.split():
+									self.assertEqual(cell, before[y, x], (y, x))
+							input.send_text(key)
+							await wait_until(lambda: not getattr(terminal, flag) and not terminal.popup_regions())
+							self.assertEqual(cells(), before)
+			finally:
+				input.send_text("\x11")
+				await asyncio.wait_for(task, 3)
+
 	async def test_borderless_panels_and_dialogs_have_distinct_ansi256_backgrounds(self):
 		with create_pipe_input() as input, tempfile.TemporaryDirectory() as directory, \
 				patch("max_term.tui.SCRIPTS_DIR", Path(directory)):
@@ -2609,9 +2702,19 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 			try:
 				await wait_until(lambda: 1 in terminal.ready and terminal.app.renderer._last_screen is not None)
 				rows = panel_rows()
+				screen = terminal.app.renderer.last_rendered_screen
+				positions = screen.visible_windows_to_write_positions
+				footer = next(position for window, position in positions.items()
+					if getattr(window.content, "text", None) == terminal.visible_footer_fragments)
+				composer = positions[terminal.composer.window]
+				self.assertEqual(footer.xpos, terminal.sidebar_width() + 1)
+				self.assertEqual(footer.width, terminal.conversation_width())
+				self.assertGreater(footer.ypos, composer.ypos)
+				self.assertIn("class:composer.rail.focus", rows[composer.ypos][footer.xpos].style.split())
 				primary = [background(cell_with_background(rows, name))
-					for name in ("sidebar", "history", "composer", "footer")]
+					for name in ("sidebar", "history", "composer")]
 				self.assertEqual(len(set(primary)), len(primary))
+				self.assertEqual(background(cell_with_background(rows, "footer")), primary[1])
 				for sClass, bFullFrame in (("sidebar", True), ("history", True), ("composer", False),
 						("footer", False)):
 					assert_padding(rows, "class:" + sClass, bFullFrame)
@@ -2703,7 +2806,7 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 					await wait_until(lambda: terminal.nThemeIndex == 7)
 					themeInfo = terminal.app.layout.current_window.render_info
 					await wait_until(lambda: (7, 2) in terminal.app.layout.current_window.render_info._rowcol_to_yx)
-					self.assertEqual(themeInfo.window_height, len(terminal.themeNames))
+					self.assertEqual(themeInfo.window_height, min(len(terminal.themeNames), nRows - 7))
 					self.assertEqual(backend.history.await_count, previousHistory)
 					self.assertEqual(terminal.composer.text, "Черновик")
 					input.send_text("\x1b[B\r")
@@ -2711,7 +2814,7 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 					self.assertTrue(terminal.app.layout.has_focus(terminal.chatWindow))
 					self.assertNotEqual(terminal.app.style.get_attrs_for_style_str("class:history").bgcolor, previousStyle)
 
-					click(*footer_button("F7: темы"))
+					input.send_text("\x1b[18~")
 					await wait_until(lambda: terminal.bThemePickerOpen and terminal.app.layout.current_window.render_info is not None)
 					input.send_text("\x1b[5~" * 4)
 					await wait_until(lambda: (1, 2) in terminal.app.layout.current_window.render_info._rowcol_to_yx)
@@ -2730,11 +2833,11 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 					input.send_text("\x11")
 					await asyncio.wait_for(task, 2)
 
-	async def test_ctrl_q_and_footer_exit_button_at_80_columns(self):
+	async def test_ctrl_q_and_footer_exit_button(self):
 		for bMouse in (False, True):
 			with self.subTest(mouse=bMouse), create_pipe_input() as input:
 				output = CScreenOutput()
-				output.nColumns = 80
+				output.nColumns = 100 if bMouse else 80
 				output.nRows = 24
 				terminal = CTerminal(CDemoBackend(), "test", input=input, output=output)
 				task = asyncio.create_task(terminal.run())
@@ -2746,7 +2849,7 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 					self.assertIn(1, terminal.ready)
 					# Первый кадр может не успеть разложить переносившийся футер:
 					# ждём, пока кнопка выхода («F10: выход») появится на экране.
-					sExitLabel = "F10: выход"
+					sExitLabel = "F10: выход" if bMouse else "F1: справка"
 					for _ in range(150):
 						screen = terminal.app.renderer._last_screen
 						rows = {nY: "".join(row[nX].char for nX in range(output.nColumns))
@@ -2756,8 +2859,9 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 						await asyncio.sleep(0.01)
 					else:
 						self.fail("Footer exit button never appeared")
-					for sLabel, _ in FOOTER_ITEMS:
+					for sLabel in ("F1: справка", "F2: вложения", "F6: файл", "F9: скрипты"):
 						self.assertIn(sLabel, "\n".join(rows.values()))
+					self.assertNotIn("F3: панели", "\n".join(rows.values()))
 					if bMouse:
 						nY, sRow = next((nY, sRow) for nY, sRow in rows.items() if sExitLabel in sRow)
 						nX = sRow.index(sExitLabel)
@@ -2770,7 +2874,7 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 						input.send_text("\x11")
 						await asyncio.wait_for(task, 2)
 
-	async def test_f9_script_menu_hides_kitty_thumbnails_until_close(self):
+	async def test_f9_script_menu_preserves_kitty_thumbnails_outside_popup(self):
 		with create_pipe_input() as input, tempfile.TemporaryDirectory() as directory, 				patch("max_term.tui.SCRIPTS_DIR", Path(directory)):
 			(Path(directory) / "sample.sh").touch()
 			output = CScreenOutput()
@@ -2794,11 +2898,11 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 				nRender = terminal.app.render_counter
 				input.send_text("\x1b[20~")
 				await wait_until(lambda: terminal.bScriptPickerOpen and terminal.app.render_counter > nRender)
-				self.assertFalse(terminal.thumbnails.displayed)
+				self.assertEqual(terminal.thumbnails.displayed, {17})
 				nRender = terminal.app.render_counter
 				terminal.set_status("Обновление при открытом меню")
 				await wait_until(lambda: terminal.app.render_counter > nRender)
-				self.assertFalse(terminal.thumbnails.displayed)
+				self.assertEqual(terminal.thumbnails.displayed, {17})
 				input.send_text("\x1b[20~")
 				await wait_until(lambda: not terminal.bScriptPickerOpen and terminal.thumbnails.displayed == {17})
 			finally:
@@ -3036,23 +3140,26 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 			try:
 				await wait_until(lambda: 1 in terminal.ready and terminal.history.window.render_info is not None)
 				nHeight = terminal.history.window.render_info.window_height
+				self.assertEqual(terminal.composer.text, "")
+				self.assertIn("Напишите сообщение…", screen_text())
 				terminal.composer.text = "Черновик"
 				self.assertEqual(screen_text().splitlines()[0].strip(), "")
-				self.assertIn("F2: архив", screen_text())
+				self.assertIn("F2: вложения", screen_text())
 				historyFrame = terminal.rightPane.children[0]
 				for nMode, bVisible in ((1, False), (2, False), (0, True)) * 2:
 					nRender = terminal.app.render_counter
 					input.send_text("\x1bOR")
 					await wait_until(lambda: terminal.nLayoutMode == nMode and terminal.bChromeVisible == bVisible and terminal.app.render_counter > nRender)
-					self.assertEqual(terminal.history.window.render_info.window_height, nHeight if bVisible else nHeight + (4 if nMode == 2 else 3))
-					self.assertEqual("Сообщение" in screen_text(), nMode != 2)
-					self.assertEqual("Enter: отправить" in screen_text(), nMode != 2)
+					self.assertEqual(terminal.history.window.render_info.window_height, nHeight if bVisible else nHeight + 2)
+					self.assertNotIn("Сообщение ─", screen_text())
+					self.assertNotIn("Enter: отправить", screen_text())
+					self.assertNotIn("Напишите сообщение…", screen_text())
 					self.assertEqual("Чаты" in screen_text(), nMode != 2)
 					self.assertIn(terminal.chat_title(), screen_text())
 					self.assertIs(terminal.rightPane.children[0], historyFrame)
 					self.assertNotIn("MAX Term", screen_text().splitlines()[0])
-					self.assertEqual("F2: архив" in screen_text(), bVisible)
-					self.assertEqual("Готово · Enter" in screen_text(), bVisible)
+					self.assertEqual("F2: вложения" in screen_text(), bVisible)
+					self.assertNotIn("Готово · Enter", screen_text())
 					self.assertEqual(terminal.composer.text, "Черновик")
 					self.assertTrue(terminal.app.layout.has_focus(terminal.composer))
 			finally:
@@ -3135,7 +3242,8 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 					self.assertTrue(terminal.bChatsVisible)
 					self.assertTrue(terminal.app.layout.has_focus(control))
 					self.assertIn(terminal.chatWindow, terminal.app.layout.visible_windows)
-					self.assertLess(terminal.history.window.render_info.window_width, 80)
+					self.assertEqual(terminal.sidebar_width(), 17)
+					self.assertEqual(terminal.history.window.render_info.window_width, 97 - terminal.sidebar_width())
 					self.assertEqual(terminal.chatId, 1)
 					self.assertEqual(terminal.composer.text, "Черновик")
 				backend.history.assert_awaited_once()

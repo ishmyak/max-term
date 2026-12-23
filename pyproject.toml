@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "max-term"
 # Версионирование по методу «номер года. номер месяца. день. номер по порядку».
-version = "2026.12.17.3"
+dynamic = ["version"]
 description = "Терминальный клиент MAX"
 requires-python = ">=3.10"
 dependencies = ["prompt-toolkit>=3.0,<4", "aiohttp>=3.13.5,<4"]
@@ -19,3 +19,6 @@ max-term = "max_term.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["max_term*"]
+
+[tool.setuptools.dynamic]
+version = {attr = "max_term.__version__"}

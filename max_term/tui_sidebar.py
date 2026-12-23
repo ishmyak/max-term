@@ -1,8 +1,40 @@
+import asyncio
 from collections import OrderedDict
 
 from prompt_toolkit.mouse_events import MouseButton, MouseEventType
+from prompt_toolkit.utils import get_cwidth
 
 from .model import single_line
+
+
+SIDEBAR_TITLE_MAX_WIDTH = 24
+SIDEBAR_MAX_WIDTH = SIDEBAR_TITLE_MAX_WIDTH + 5
+SIDEBAR_TITLE_SCROLL_SECONDS = 0.4
+
+
+def clip_sidebar_text(text, width):
+	if width <= 0:
+		return ""
+	if get_cwidth(text) <= width:
+		return text
+	cells = 0
+	for index, character in enumerate(text):
+		cells += get_cwidth(character)
+		if cells >= width:
+			return text[:index] + "…"
+
+
+def scroll_sidebar_text(text, width, offset):
+	queue = text + "   "
+	start = offset % len(queue)
+	visible = queue[start:] + queue[:start]
+	cells = 0
+	for index, character in enumerate(visible):
+		char_width = get_cwidth(character)
+		if cells + char_width > width:
+			return visible[:index] + " " * (width - cells)
+		cells += char_width
+	return visible
 
 
 class CSidebar:
@@ -17,10 +49,7 @@ class CSidebar:
 		return list(self.chats.values())
 
 	def sidebar_title_fragments(self):
-		"""Заголовок списка чатов с линией-разделителем до края панели."""
-		sTitle = self.focus_marker(self.chatWindow) + "Чаты "
-		nContent = max(8, self.app.output.get_size().columns // 5) - 2
-		return [("", sTitle, self.hide_chats), ("", "─" * max(0, nContent - len(sTitle)))]
+		return [("", self.focus_marker(self.chatWindow) + "Чаты ", self.hide_chats)]
 
 	def toggle_chats(self, event):
 		if event.button == MouseButton.LEFT and event.event_type == MouseEventType.MOUSE_UP:
@@ -71,33 +100,30 @@ class CSidebar:
 		self.app.layout.focus(self.chatControl)
 		self.app.invalidate()
 
-	def chat_preview(self, chat):
-		"""Превью последнего сообщения чата (одна строка, усечённая по ширине сайдбара)."""
-		sPreview = ""
-		dMessages = self.messages.get(chat.id, {})
-		if dMessages:
-			last = max(dMessages.values(), key=lambda message: message.timestamp)
-			# Сообщение без текста (только вложение) — показываем маркер по типу.
-			sText = last.text or ""
-			if not sText and (last.images or last.files):
-				sPreview = "📎 Вложение"
-			elif getattr(last, "sender", "") and last.sender != "Вы":
-				sPreview = f"{last.sender}: {sText}"
-			else:
-				sPreview = sText
-		sPreview = single_line(sPreview)
-		nMax = max(8, self.app.output.get_size().columns // 5) - 2
-		if len(sPreview) > nMax:
-			sPreview = sPreview[:max(1, nMax - 1)] + "…"
-		return sPreview
+	def sidebar_width(self):
+		return min(SIDEBAR_MAX_WIDTH, max(8, self.app.output.get_size().columns // 6) + 1)
+
+	def sidebar_content_width(self):
+		return self.sidebar_width() - 2
+
+	async def animate_sidebar_titles(self):
+		while True:
+			await asyncio.sleep(SIDEBAR_TITLE_SCROLL_SECONDS)
+			info = self.chatWindow.render_info
+			if (self.bChatsVisible and self.bWindowFocused and not self.bReduceMotion
+					and not self.any_modal_open() and info is not None
+					and self.sidebarOverflowRows.intersection(info.displayed_lines)):
+				self.nSidebarTitleOffset += 1
+				self.app.invalidate()
+			elif self.nSidebarTitleOffset:
+				self.nSidebarTitleOffset = 0
+				self.app.invalidate()
 
 	def highlighted_line(self):
 		"""Визуальная строка в списке чатов, с которой начинается выделенный чат.
 
-		Совпадает с раскладкой chat_fragments (тех же групп и шапок): каждый чат —
-		строка имени плюс при наличии превью ещё одна; при двух группах между ними
-		идёт строка-заголовок. Служит позицией курсора, чтобы скролл сайдбара
-		удерживал выделенный чат в видимой области.
+		У каждого чата одна строка. Когда групп две, у каждой есть заголовок.
+		Позиция курсора удерживает выделенный чат в видимой области.
 		"""
 		chats = self.visible_chats()
 		if not chats:
@@ -114,8 +140,6 @@ class CSidebar:
 				if chat.id == highlightedId:
 					return line
 				line += 1  # имя чата
-				if self.chat_preview(chat):
-					line += 1  # строка превью
 		return 0
 
 	def chat_groups(self):
@@ -126,6 +150,7 @@ class CSidebar:
 		return (("Непрочитанные", unreadChats), ("Остальные", readChats))
 
 	def chat_fragments(self):
+		self.sidebarOverflowRows.clear()
 		chats = self.visible_chats()
 		if not chats:
 			return [("", "Нет чатов")]
@@ -138,54 +163,52 @@ class CSidebar:
 		bShowHeaders = len(groups) > 1
 		fragments = []
 		bFirst = True
+		nLine = 0
+		nAvailable = self.sidebar_content_width() - 2
 		for sTitle, groupChats in groups:
 			if bShowHeaders:
 				if not bFirst:
 					fragments.append(("", "\n"))
+					nLine += 1
 				bFirst = False
 				fragments.append(("class:group.header", f"— {sTitle} —"))
 			for chat in groupChats:
 				if not bFirst:
 					fragments.append(("", "\n"))
+					nLine += 1
 				bFirst = False
 				nIndex = chatIndexOf[chat.id]
 				sStyle = "class:chat.current" if chat.id == self.chatId else ""
-				if chat.id == highlightedId:
-					sStyle = "class:chat.highlight"
+				bSelected = chat.id == highlightedId
+				if bSelected:
+					sStyle = "class:chat.selected"
 				sUnread = f"({self.unread[chat.id]}) " if self.unread[chat.id] else ""
-				nAttachments = self.chat_attachment_count(chat.id)
-				sAttachments = f" [📎{nAttachments}]" if nAttachments else ""
-				sPrefix = "› " if chat.id == self.chatId else "  "
+				sMarker = "▏" if bSelected else "›" if chat.id == self.chatId else " "
+				sPresence = ""
+				if chat.nContactId is not None and not self.backend.is_bot(chat.nContactId):
+					bOnline = self.backend.is_online(chat.nContactId)
+					sPresence = " ●" if bOnline else " ○"
 				def on_mouse(event, chatId=chat.id, nRow=nIndex):
 					if event.button == MouseButton.LEFT and event.event_type == MouseEventType.MOUSE_UP:
 						self.nHighlighted = nRow
 						self.spawn(self.open_chat(chatId))
 						return None
 					return NotImplemented
-				fragments.append((sStyle, sPrefix + sUnread + single_line(chat.title) + sAttachments, on_mouse))
-				if chat.nContactId is not None and not self.backend.is_bot(chat.nContactId):
-					# Индикатор после имени, чтобы текст всех чатов начинался с одной колонки.
-					bOnline = self.backend.is_online(chat.nContactId)
-					fragments.append((("class:chat.online" if bOnline else "class:chat.offline"), " ●" if bOnline else " ○", on_mouse))
-				# Превью последнего сообщения — вторая строка чата. Стиль повторяет
-				# строку имени, чтобы выделение/текущий чат охватывал обе строки;
-				# у обычного чата превью приглушено через class:chat.preview.
-				sPreview = self.chat_preview(chat)
-				if sPreview:
-					sPreviewStyle = sStyle if sStyle else "class:chat.preview"
-					# Превью — вторая строка чата: отступ глубже строки имени (имя начинается
-					# с колонки 2), плюс димированный маркер-стрелка, чтобы визуально
-					# отделить текст последнего сообщения от наименования группы/контакта.
-					fragments.append((sPreviewStyle, "\n   » " + sPreview, on_mouse))
+				nWidth = min(SIDEBAR_TITLE_MAX_WIDTH, nAvailable - get_cwidth(sUnread + sPresence))
+				sTitle = single_line(chat.title)
+				if nWidth > 1 and get_cwidth(sTitle) > nWidth:
+					self.sidebarOverflowRows.add(nLine)
+				if nLine in self.sidebarOverflowRows and self.nSidebarTitleOffset and not self.bReduceMotion:
+					sTitle = scroll_sidebar_text(sTitle, nWidth, self.nSidebarTitleOffset)
+				else:
+					sTitle = clip_sidebar_text(sTitle, nWidth)
+				sMarkStyle = "class:chat.selected.mark" if bSelected else sStyle
+				fragments.append((sMarkStyle, sMarker, on_mouse))
+				fragments.append((sStyle, " " + sUnread + sTitle, on_mouse))
+				if sPresence:
+					sPresenceStyle = "class:chat.online" if bOnline else "class:chat.offline"
+					fragments.append((f"{sStyle} {sPresenceStyle}", sPresence, on_mouse))
 		return fragments
-
-	def chat_attachment_count(self, chatId):
-		"""Число вложений среди сообщений чата (изображения и файлы)."""
-		nCount = 0
-		for message in self.messages.get(chatId, {}).values():
-			nCount += len(getattr(message, "images", ()) or ())
-			nCount += len(getattr(message, "files", ()) or ())
-		return nCount
 
 	async def refresh_chats(self):
 		if self.bRefreshing:

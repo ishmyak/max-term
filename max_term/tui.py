@@ -3,17 +3,9 @@ import base64
 import logging
 from collections import defaultdict, OrderedDict
 from dataclasses import dataclass
-import importlib.metadata as _metadata
+from . import __version__ as APP_VERSION
 
 logger = logging.getLogger(__name__)
-
-# Действующая версия приложения. Читаем из установленного пакета; если проект
-# запущен из исходников без установки — подставляем актуальную литеральную.
-# Версионирование: «номер года. номер месяца. день. номер по порядку» (ГГГГ.ММ.ДД.Н).
-try:
-	APP_VERSION = _metadata.version("max-term")
-except _metadata.PackageNotFoundError:
-	APP_VERSION = "2026.12.17.3"
 
 # Заголовок попапа справки (F1) с выведенной версией приложения.
 HELP_TITLE = f"Справка: горячие клавиши · v{APP_VERSION}"
@@ -73,7 +65,7 @@ THEME_CONFIG_NAME = "theme.conf"
 # мышью (действие то же, что у клавиши — см. footer_click).
 FOOTER_ITEMS = [
 	("F1: справка", "help"),
-	("F2: архив", "attachments"),
+	("F2: вложения", "attachments"),
 	("F3: панели", "panels"),
 	("F4: 100 сообщений", "history"),
 	("F5: обновить", "refresh"),
@@ -110,17 +102,19 @@ HELP_ROWS = (
 	("Ctrl+C", "Копировать выделенное / очистить ввод"),
 	("Ctrl+V", "Вставить из буфера"),
 	("Alt+C", "Копировать текст последнего сообщения"),
-	("Esc+R", "Ответить на последнее сообщение"),
+	("Space (история)", "Выбрать сообщение"),
+	("Esc+R", "Ответить на сообщение"),
+	("Alt+D", "Удалить сообщение с подтверждением"),
 	("↑/↓", "Навигация (чаты, попапы)"),
 	("PgUp/PgDn", "Пролистать историю"),
 	("Home/End", "В начало / в конец истории"),
 	("Alt+X", "Убрать последнее вложение"),
 	("Alt+P", "Закреплённые сообщения"),
-	("Alt+B", "Закрепить последнее сообщение"),
+	("Alt+B", "Закрепить сообщение"),
 	("Alt+U", "Открепить сообщение чата"),
-	("Alt+F", "Переслать последнее сообщение в чат"),
+	("Alt+F", "Переслать сообщение в чат"),
 	("Alt+M", "Отметить прочитанным до последнего сообщения"),
-	("Alt+E", "Редактировать последнее своё сообщение"),
+	("Alt+E", "Редактировать своё сообщение"),
 	("Alt+G", "Создать группу"),
 	("Alt+J", "Вступить по ссылке"),
 	("Alt+I", "Пригласить в открытую группу"),
@@ -143,6 +137,7 @@ from prompt_toolkit.layout import ConditionalContainer, Dimension, Float, FloatC
 from prompt_toolkit.layout.containers import ScrollOffsets
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.layout.layout import walk
+from prompt_toolkit.layout.processors import AfterInput, ConditionalProcessor
 from prompt_toolkit.mouse_events import MouseButton, MouseEventType
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.styles import DynamicStyle, Style, merge_styles
@@ -171,6 +166,8 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 		self.sStateDir = sStateDir
 		self.screenSize = None
 		self.bChatsVisible = True
+		self.nSidebarTitleOffset = 0
+		self.sidebarOverflowRows = set()
 		self.bChatFilterOpen = False
 		self.bHistorySearchOpen = False
 		self.bDateFilterOpen = False
@@ -264,6 +261,13 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 		self.fileRanges = []
 		self.reactionRanges = []
 		self.senderRanges = []
+		self.historyMessageRanges = {}
+		self.selectedMessage = None
+		self.forwardMessage = None
+		self.deleteConfirmation = None
+		self.historyMetaRanges = []
+		self.historyMessageRows = set()
+		self.historyIndentedRows = set()
 		self.linkRanges = []
 		self.shareRanges = []
 		self.reactionSelector = None
@@ -291,8 +295,11 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 			# рендере, поэтому лимит следует за размером терминала.
 			# dont_extend_height: иначе свободное место окна распределялось бы
 			# по максимуму (до половины) даже при пустом поле.
-			height=lambda: Dimension(min=2, max=max(2, self.app.output.get_size().rows // 2)),
-			dont_extend_height=True, multiline=True, wrap_lines=True, focus_on_click=True)
+			height=lambda: Dimension(min=1, max=max(1, self.app.output.get_size().rows // 2)),
+			dont_extend_height=True, multiline=True, wrap_lines=True, focus_on_click=True,
+			input_processors=[ConditionalProcessor(AfterInput("Напишите сообщение…", style="class:composer.placeholder"),
+				filter=Condition(lambda: not (self.composer.text or self.bEditing or self.bCreateGroup
+					or self.bJoinGroup or self.bScheduleMode)))])
 		self.composer.buffer.on_text_changed += self.composer_text_changed
 		self.filePath = TextArea(height=1, multiline=False, prompt="Файл: ",
 			completer=PathCompleter(expanduser=True), style="class:field")
@@ -303,7 +310,8 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 		self.historySearch.buffer.on_text_changed += self.history_search_changed
 		self.dateFilter = TextArea(height=1, multiline=False, prompt="Дата (ДД.ММ.ГГГГ): ",
 			style="class:field", focus_on_click=True)
-		self.history = TextArea(read_only=True, scrollbar=True, wrap_lines=True, focusable=True)
+		self.history = TextArea(read_only=True, scrollbar=True, wrap_lines=True, focusable=True,
+			get_line_prefix=self.history_line_prefix)
 		self.history.control = CImageHistoryControl(self.history.buffer, self.click_history, CReactionProcessor(self), self.scroll_history)
 		self.history.window.content = self.history.control
 		self.history.window.right_margins = [CTransparentScrollbar(self.history.window)]
@@ -415,7 +423,7 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 			VSplit([
 				Window(char="│", width=1, style="class:picker.border"),
 				HSplit([
-					Window(FormattedTextControl("Переслать последнее сообщение"), height=1, style="class:panel.title"),
+					Window(FormattedTextControl("Переслать сообщение"), height=1, style="class:panel.title"),
 					Window(self.chatPickControl, wrap_lines=False, ignore_content_width=True),
 					Window(FormattedTextControl("↑↓: выбор · Enter: переслать · Esc: закрыть"), height=1),
 				]),
@@ -460,23 +468,22 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 			]),
 			Window(char="─", height=1, style="class:picker.border"),
 		], style="class:picker", modal=True)
-		composerPanel = HSplit([
-			# Верхней рамки нет: заголовок «Сообщение ────…» прижат к верхнему
-			# краю блока ввода и начинается сразу под перепиской.
-			VSplit([
-				Window(width=1),
-				HSplit([
-					ConditionalContainer(Window(FormattedTextControl(self.composer_title_fragments),
-						height=1, style="class:panel.title", wrap_lines=False), filter=Condition(self.composer_title_visible)),
-					ConditionalContainer(Window(FormattedTextControl(self.reply_banner_text), height=1, style="class:reply.banner"),
-						filter=Condition(lambda: self.replyTarget is not None)),
-					self.composer,
-					ConditionalContainer(self.emojiWindow, filter=Condition(self.emoji_visible)),
-				]),
-				Window(width=1),
+		self.deleteControl = FormattedTextControl(self.delete_confirmation_text, focusable=True)
+		deletePanel = HSplit([
+			Window(FormattedTextControl("Удалить сообщение?"), height=1, style="class:panel.title"),
+			Window(self.deleteControl, wrap_lines=True),
+			Window(FormattedTextControl("Enter: удалить · Esc: отменить"), height=1),
+		], style="class:picker", modal=True)
+		composerPanel = VSplit([
+			Window(width=1, style=self.composer_rail_style),
+			Window(width=1),
+			HSplit([
+				ConditionalContainer(Window(FormattedTextControl(self.reply_banner_text), height=1, style="class:reply.banner"),
+					filter=Condition(lambda: self.replyTarget is not None)),
+				self.composer,
+				ConditionalContainer(self.emojiWindow, filter=Condition(self.emoji_visible)),
 			]),
-			# Нижней рамки нет: панель ввода прилегает к строке состояния вровень
-			# с левой панелью.
+			Window(width=1),
 		], style="class:composer")
 		self.leftPane = HSplit([
 			Window(height=1),
@@ -484,85 +491,74 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 				Window(width=1),
 				HSplit([
 					ConditionalContainer(Window(FormattedTextControl(self.sidebar_title_fragments),
-						height=1, style="class:panel.title", wrap_lines=False), filter=Condition(lambda: self.nLayoutMode != 2)),
+						height=1, style="class:sidebar.title", wrap_lines=False), filter=Condition(lambda: self.nLayoutMode != 2)),
 					ConditionalContainer(self.chatFilter, filter=Condition(lambda: self.bChatFilterOpen)),
 					self.chatWindow,
 				]),
 				Window(width=1),
 			]),
 			Window(height=1),
-		], style="class:sidebar", width=lambda: max(8, self.app.output.get_size().columns // 5))
+		], style="class:sidebar", width=self.sidebar_width)
+		self.newMessagesFloat = Float(right=1, bottom=0, height=1, width=self.new_messages_width,
+			content=ConditionalContainer(
+				Window(FormattedTextControl(self.new_messages_fragments), height=1, style="class:new.messages"),
+				filter=Condition(lambda: not self.bAtHistoryEnd and self.chatId is not None)))
+		conversationFooter = ConditionalContainer(HSplit([
+			ConditionalContainer(Window(FormattedTextControl(self.status_fragments), height=1,
+				style="class:status", wrap_lines=False), filter=Condition(self.status_visible)),
+			Window(FormattedTextControl(self.visible_footer_fragments), height=self.footer_height, wrap_lines=False),
+		], style="class:footer"), filter=Condition(lambda: self.bChromeVisible))
 		self.rightPane = HSplit([
 			Window(height=1),
 			VSplit([
 				Window(width=1),
 				HSplit([
-					Window(FormattedTextControl(self.chat_title_fragments), height=1, style="class:panel.title",
+					Window(FormattedTextControl(self.chat_title_fragments), height=1, style="class:conversation.title",
 						wrap_lines=False),
 					ConditionalContainer(self.historySearch, filter=Condition(lambda: self.bHistorySearchOpen)),
 					ConditionalContainer(self.dateFilter, filter=Condition(lambda: self.bDateFilterOpen)),
-					self.history,
+					FloatContainer(content=self.history, floats=[self.newMessagesFloat]),
 					ConditionalContainer(Window(FormattedTextControl(self.attachment_text), height=1),
 						filter=Condition(lambda: bool(self.attachmentDrafts.get(self.chatId)))),
+					composerPanel,
+					conversationFooter,
 				]),
 				Window(width=1),
 			]),
 			Window(height=1),
 		], width=Dimension(weight=4), style="class:history")
-		self.scriptFloat = Float(left=2, top=6, height=lambda: self.script_picker_height(),
-			width=lambda: self.script_picker_width(),
+		self.popupMarginWindows = []
+		self.scriptFloat = Float(left=1, top=5, height=lambda: self.script_picker_height() + 2,
+			width=lambda: min(self.app.output.get_size().columns, self.script_picker_width() + 2),
 			z_index=2,
-			content=ConditionalContainer(scriptPicker, filter=Condition(lambda: self.bScriptPickerOpen)))
+			content=ConditionalContainer(self.with_popup_margin(scriptPicker), filter=Condition(lambda: self.bScriptPickerOpen)))
 		self.clearFloat = Float(left=0, top=0, height=1, width=lambda: self.clear_button_width(),
 			content=ConditionalContainer(
 				Window(FormattedTextControl(self.clear_button_fragments), height=1, style="class:clear.button"),
 				filter=Condition(lambda: bool(self.composer.text))))
-		self.newMessagesFloat = Float(right=2, bottom=2, height=1, width=lambda: self.new_messages_width(),
-			content=ConditionalContainer(
-				Window(FormattedTextControl(self.new_messages_fragments), height=1, style="class:new.messages"),
-				filter=Condition(lambda: self.bAtHistoryEnd is False and self.chatId is not None)))
-		layout = Layout(FloatContainer(content=HSplit([
-			VSplit([
-				ConditionalContainer(self.leftPane, filter=Condition(lambda: self.bChatsVisible)),
-				# Поле ввода лежит на переписке: по бокам панели ввода —
-				# «заливка» фоном истории, так что поле выглядит вложенным
-				# в окно сообщений. Снизу панель прилегает к статусу вровень
-				# с левой панелью.
-				HSplit([
-					self.rightPane,
-					VSplit([
-						Window(width=2, style="class:history"),
-						composerPanel,
-						Window(width=2, style="class:history"),
-					]),
-				]),
-			]),
-			ConditionalContainer(HSplit([
-				ConditionalContainer(Window(FormattedTextControl(self.status_fragments), height=1,
-					style="class:status"), filter=Condition(self.status_visible)),
-				Window(FormattedTextControl(self.visible_footer_fragments),
-					height=self.footer_height, wrap_lines=False),
-			], style="class:footer"), filter=Condition(lambda: self.bChromeVisible)),
+		layout = Layout(FloatContainer(content=VSplit([
+			ConditionalContainer(self.leftPane, filter=Condition(lambda: self.bChatsVisible)),
+			self.rightPane,
 		]), floats=[Float(left=0, right=0, top=0, bottom=0, z_index=1,
 			transparent=Condition(lambda: self.bReduceMotion),
 			content=ConditionalContainer(Window(style="class:dim.overlay"),
-				filter=Condition(lambda: self.any_modal_open()))),
+				filter=Condition(lambda: self.any_modal_open() and not self.local_popup_open()))),
 			Float(width=lambda: min(ATTACH_PICKER_MAX_WIDTH, self.app.output.get_size().columns),
 			top=2, bottom=2, z_index=2,
 			content=ConditionalContainer(imagePicker, filter=Condition(lambda: self.bImagePickerOpen))),
 			self.scriptFloat,
 			self.clearFloat,
-			self.newMessagesFloat,
 			Float(width=lambda: min(ATTACH_PICKER_MAX_WIDTH, self.app.output.get_size().columns),
 				top=2, height=7, z_index=2,
 				content=ConditionalContainer(filePicker, filter=Condition(lambda: self.bFilePickerOpen))),
-			Float(width=lambda: min(POPUP_MAX_WIDTH, self.app.output.get_size().columns),
-				height=lambda: min(len(self.themeNames) + 5, self.app.output.get_size().rows),
-				z_index=3, content=ConditionalContainer(themePicker, filter=Condition(lambda: self.bThemePickerOpen))),
-			Float(width=lambda: min(POPUP_MAX_WIDTH, self.app.output.get_size().columns),
-				height=lambda: min(len(HELP_ROWS) + 4, HELP_PICKER_MAX_HEIGHT,
-					max(HELP_PICKER_MIN_HEIGHT, self.app.output.get_size().rows - 6)),
-				z_index=3, content=ConditionalContainer(helpPicker, filter=Condition(lambda: self.bHelpPickerOpen))),
+			Float(width=lambda: min(POPUP_MAX_WIDTH + 2, self.app.output.get_size().columns),
+				height=lambda: min(len(self.themeNames) + 7, self.app.output.get_size().rows),
+				z_index=3, content=ConditionalContainer(self.with_popup_margin(themePicker), filter=Condition(lambda: self.bThemePickerOpen))),
+			Float(width=lambda: min(POPUP_MAX_WIDTH + 2, self.app.output.get_size().columns),
+				height=lambda: min(min(len(HELP_ROWS) + 4, HELP_PICKER_MAX_HEIGHT,
+					max(HELP_PICKER_MIN_HEIGHT, self.app.output.get_size().rows - 6)) + 2,
+					self.app.output.get_size().rows),
+				z_index=3, content=ConditionalContainer(self.with_popup_margin(helpPicker), filter=Condition(lambda: self.bHelpPickerOpen))),
 			Float(width=lambda: min(POPUP_MAX_WIDTH, self.app.output.get_size().columns),
 				height=lambda: min(len(self.pinnedList) + 4, self.app.output.get_size().rows),
 				z_index=3, content=ConditionalContainer(pinnedPicker, filter=Condition(lambda: self.bPinnedPickerOpen))),
@@ -578,6 +574,10 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 			Float(width=lambda: min(POPUP_MAX_WIDTH, self.app.output.get_size().columns),
 				height=lambda: min(len(self.removeList) + 4, self.app.output.get_size().rows),
 				z_index=3, content=ConditionalContainer(removePicker, filter=Condition(lambda: self.bRemovePickerOpen))),
+			Float(width=lambda: min(POPUP_MAX_WIDTH + 2, self.app.output.get_size().columns),
+				height=lambda: min(8, self.app.output.get_size().rows),
+				z_index=3, content=ConditionalContainer(self.with_popup_margin(deletePanel),
+					filter=Condition(lambda: self.deleteConfirmation is not None))),
 			Float(left=0, top=0, width=lambda: min(max(6, len(self.sErrorText) + 2), self.app.output.get_size().columns),
 				height=1, z_index=100,
 				content=ConditionalContainer(Window(FormattedTextControl(lambda: "⚠ " + single_line(self.sErrorText)),
@@ -601,6 +601,7 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 			self.chatPickControl: "Выбор чата для пересылки",
 			self.inviteControl: "Приглашение участника",
 			self.removeControl: "Удаление участника",
+			self.deleteControl: "Подтверждение удаления сообщения",
 		})
 		self.app = Application(layout=layout, key_bindings=self.key_bindings(), full_screen=True, mouse_support=True,
 			input=input, output=output, before_render=self.prepare_render, after_render=self.render_thumbnails,
@@ -626,20 +627,42 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 		self.copy_to_clipboard(sText)
 		self.flash("Текст последнего сообщения скопирован")
 
-	async def delete_message(self):
-		"""Удалить последнее сообщение открытого чата (Alt+D).
+	def confirm_delete_message(self):
+		if self.any_modal_open():
+			return
+		message = self.action_message()
+		if message is None:
+			self.set_status("Сообщение для удаления недоступно")
+			return
+		self.deleteConfirmation = message
+		self.deletePreviousWindow = self.app.layout.current_window
+		self.app.layout.focus(self.deleteControl)
+		self.app.invalidate()
 
-		Своё сообщение удаляется «для всех», чужое — только «для себя».
-		"""
-		if self.chatId is None:
-			self.set_status("Сначала откройте чат")
+	def delete_confirmation_text(self):
+		message = self.deleteConfirmation
+		if message is None:
+			return ""
+		sScope = "для всех" if message.sender == "Вы" else "для себя"
+		sText = single_line(message.text or "") or "Сообщение без текста"
+		if len(sText) > 240:
+			sText = sText[:239] + "…"
+		return f"Область удаления: {sScope}\n{sText}"
+
+	def close_delete_confirmation(self):
+		message = self.deleteConfirmation
+		self.deleteConfirmation = None
+		if self.deletePreviousWindow in walk(self.app.layout.container, skip_hidden=True):
+			self.app.layout.focus(self.deletePreviousWindow)
+		else:
+			self.focus_composer()
+		self.app.invalidate()
+		return message
+
+	async def delete_message(self, message):
+		if message.id not in self.messages.get(message.chatId, {}):
+			self.set_status("Сообщение для удаления недоступно")
 			return
-		messages = self.messages.get(self.chatId, {})
-		if not messages:
-			self.set_status("Нет сообщений для удаления: дождитесь истории")
-			return
-		message = max(messages.values(), key=lambda item: item.timestamp)
-		# «Для всех» допустимо только для своих (sender=="Вы"); чужое — «для себя».
 		bForSelf = message.sender != "Вы"
 		try:
 			await self.backend.delete_message(message.chatId, message.id, bForSelf)
@@ -654,7 +677,7 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 			self.set_status("Не удалось удалить сообщение. Проверьте соединение.")
 			return
 		# Убираем сообщение из локального кэша и перерисовываем историю.
-		self.messages[message.chatId].pop(message.id, None)
+		self.messages.get(message.chatId, {}).pop(message.id, None)
 		key = (message.chatId, message.id)
 		self.seenMessages.pop(key, None)
 		if self.replyTarget is not None and (self.replyTarget.chatId, self.replyTarget.id) == key:
@@ -967,14 +990,15 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 			fragments.append((sStyle, single_line(chat.title), on_mouse))
 		return fragments
 
-	def show_forward_picker(self):
-		"""Открыть пикер выбора целевого чата для пересылки последнего сообщения."""
+	def show_forward_picker(self, message):
+		"""Открыть пикер выбора целевого чата для пересылки сообщения."""
 		if self.bChatPickerOpen:
 			self.close_forward_picker()
 			return
 		if not self.chats:
 			self.set_status("Нет чатов для пересылки")
 			return
+		self.forwardMessage = message
 		self.chatList = list(self.chats.values())
 		self.nChatPickIndex = 0
 		self.bChatPickerOpen = True
@@ -985,6 +1009,7 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 	def close_forward_picker(self):
 		"""Закрыть пикер пересылки и вернуть фокус."""
 		self.bChatPickerOpen = False
+		self.forwardMessage = None
 		if getattr(self, "chatPickPreviousWindow", None) in walk(self.app.layout.container, skip_hidden=True):
 			self.app.layout.focus(self.chatPickPreviousWindow)
 		else:
@@ -996,35 +1021,34 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 		self.app.invalidate()
 
 	def choose_forward_target(self):
-		"""Enter в пикере: переслать последнее сообщение открытого чата в выбранный чат."""
+		"""Enter в пикере: переслать выбранное сообщение в выбранный чат."""
 		if not self.chatList:
 			self.close_forward_picker()
 			return
 		target = self.chatList[self.nChatPickIndex]
-		self.spawn(self.forward_to_chat(target))
+		message = self.forwardMessage
+		self.close_forward_picker()
+		if message is not None:
+			self.spawn(self.forward_to_chat(target, message))
 
-	async def forward_last_message(self):
-		"""Alt+F: открыть пикер целевого чата для пересылки последнего сообщения."""
+	async def open_forward_picker(self):
+		"""Alt+F: открыть пикер целевого чата для пересылки сообщения."""
 		if self.chatId is None:
 			self.set_status("Сначала откройте чат")
 			return
-		messages = self.messages.get(self.chatId, {})
-		if not messages:
-			self.set_status("Нет сообщений для пересылки: дождитесь истории")
+		message = self.action_message()
+		if message is None:
+			self.set_status("Сообщение для пересылки недоступно")
 			return
 		if not self.chats:
 			self.set_status("Нет чатов для пересылки")
 			return
-		self.show_forward_picker()
+		self.show_forward_picker(message)
 
-	async def forward_to_chat(self, targetChat):
-		"""Переслать последнее сообщение открытого чата в выбранный целевой чат."""
-		self.close_forward_picker()
-		messages = self.messages.get(self.chatId, {})
-		if not messages:
-			self.set_status("Нет сообщений для пересылки: дождитесь истории")
+	async def forward_to_chat(self, targetChat, message):
+		if message.id not in self.messages.get(message.chatId, {}):
+			self.set_status("Сообщение для пересылки недоступно")
 			return
-		message = max(messages.values(), key=lambda item: item.timestamp)
 		sName = single_line(getattr(targetChat, "title", "") or "")
 		try:
 			await self.backend.forward_message(message.chatId, message.id, targetChat.id)
@@ -1062,13 +1086,37 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 			return
 		if self.thumbnails:
 			self.thumbnails.render(self.history.window, self.history.document, self.thumbnailRows,
-				self.bImagePickerOpen or self.bFilePickerOpen or self.bScriptPickerOpen or self.bThemePickerOpen
-				or self.bScheduledPickerOpen)
+				self.bImagePickerOpen or self.bFilePickerOpen or self.bScheduledPickerOpen,
+				obscured_regions=self.popup_regions())
+
+	def with_popup_margin(self, content):
+		top = Window(height=1, char=" ")
+		bottom = Window(height=1, char=" ")
+		self.popupMarginWindows.append((top, bottom))
+		return HSplit([
+			top,
+			VSplit([Window(width=1, char=" "), content, Window(width=1, char=" ")]),
+			bottom,
+		], style="class:dim.overlay")
+
+	def popup_regions(self):
+		screen = self.app.renderer.last_rendered_screen
+		if screen is None:
+			return []
+		positions = screen.visible_windows_to_write_positions
+		return [(positions[top].xpos, positions[top].ypos,
+			positions[top].xpos + positions[top].width, positions[bottom].ypos + 1)
+			for top, bottom in self.popupMarginWindows if top in positions and bottom in positions]
+
+	def local_popup_open(self):
+		return (self.bScriptPickerOpen or self.bThemePickerOpen or self.bHelpPickerOpen
+			or self.deleteConfirmation is not None)
 
 	def any_modal_open(self):
 		return (self.bImagePickerOpen or self.bFilePickerOpen or self.bScriptPickerOpen
 			or self.bThemePickerOpen or self.bHelpPickerOpen or self.bPinnedPickerOpen or self.bScheduledPickerOpen
-			or self.bChatPickerOpen or self.bInvitePickerOpen or self.bRemovePickerOpen)
+			or self.bChatPickerOpen or self.bInvitePickerOpen or self.bRemovePickerOpen
+			or self.deleteConfirmation is not None)
 
 	def prepare_render(self, app):
 		self.focusSpeech.update(app, self.bWindowFocused)
@@ -1119,6 +1167,18 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 		# стоит кнопка статуса, поэтому сдвиг на +2.
 		for nBoundary in sorted(FOOTER_GROUP_AFTER, reverse=True):
 			buttons.insert(nBoundary + 2, ("class:footer.sep", " | "))
+		if nWidth is not None and sum(len(item[1]) + 2 for item in buttons) - 2 > nWidth:
+			online = buttons[0]
+			buttons = [("class:footer.key", " " + self._footer_label(action) + " ", self.footer_click(action))
+				for action in ("help", "attachments", "file", "scripts")]
+			if sum(len(item[1]) + 2 for item in buttons) - 2 > nWidth:
+				buttons = [(style, " " + label.split(":")[0].strip() + " ", callback)
+					for style, label, callback in buttons]
+			exitButton = ("class:footer.key", " " + self._footer_label("exit") + " ", self.footer_click("exit"))
+			if sum(len(item[1]) + 2 for item in buttons) + len(exitButton[1]) <= nWidth:
+				buttons.append(exitButton)
+			if sum(len(item[1]) + 2 for item in buttons) + len(online[1]) <= nWidth:
+				buttons.insert(0, online)
 		if nWidth is None:
 			fragments = []
 			nColumn = 0
@@ -1163,18 +1223,19 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 		return fragments
 
 	def visible_footer_fragments(self):
-		return self.footer_fragments(self.app.output.get_size().columns)
+		return self.footer_fragments(self.conversation_width())
+
+	def conversation_width(self):
+		return max(1, self.app.output.get_size().columns - (self.sidebar_width() if self.bChatsVisible else 0) - 2)
 
 	def footer_height(self):
 		return 1 + sum(fragment[1] == "\n" for fragment in self.visible_footer_fragments())
 
 	def spare_rows(self):
-		# Под историей пять фиксированных строк (статус, эмодзи, заголовок,
-		# две строки поля ввода); две сверх того — запас, чтобы история
-		# оставалась видимой с отступами.
+		# Отступы и строки поля ввода, заголовка, статуса и палитры.
 		nDraftRows = bool(self.replyTarget) + bool(self.attachmentDrafts.get(self.chatId))
 		nFooterRows = self.footer_height() if self.bChromeVisible else 0
-		return self.app.output.get_size().rows - nFooterRows - 7 - nDraftRows
+		return self.app.output.get_size().rows - nFooterRows - 6 - nDraftRows
 
 	def status_visible(self):
 		return self.spare_rows() >= 2
@@ -1225,7 +1286,7 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 		хвоста основного сообщения."""
 		sMsg = self.sTransient if self.sTransient else self.sStatus
 		sBackground = self.background_status()
-		nWidth = self.app.output.get_size().columns
+		nWidth = self.conversation_width()
 		nUnread = self.total_unread()
 		# Глобальный счётчик непрочитанных — короткий приоритетный префикс.
 		sBadge = f"🔵{nUnread} " if nUnread else ""
@@ -1233,7 +1294,7 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 		fragments = [("class:status.unread", sBadge)] if sBadge else []
 		fragments.append(("", " " + self._truncate(single_line(sMsg), nMain)))
 		if sBackground:
-			fragments.append(("class:status.loading", " · " + sBackground))
+			fragments.append(("class:status.loading", (" · " if sMsg else "") + sBackground))
 		return fragments
 
 	def footer_click(self, sAction):
@@ -1330,8 +1391,8 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 			pass
 		# Зажим у краёв экрана: не уезжать за левую границу и не обрезаться справа.
 		nWidthLimit = min(SCRIPT_PICKER_MAX_WIDTH, max(1, nColumns - 2))
-		self.scriptFloat.left = max(1, min(nLeft, nColumns - nWidthLimit - 1))
-		self.scriptFloat.top = max(1, nTop - self.script_picker_height() - 1)
+		self.scriptFloat.left = max(0, min(nLeft - 1, nColumns - nWidthLimit - 2))
+		self.scriptFloat.top = max(0, nTop - self.script_picker_height() - 2)
 
 	def script_picker_width(self):
 		"""Ширина меню скриптов: две колонки по самой длинной строке + запас.

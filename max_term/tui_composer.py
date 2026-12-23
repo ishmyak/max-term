@@ -60,16 +60,15 @@ class CComposer:
 		self.app.invalidate()
 		self.set_status(f"Ответ на сообщение от {single_line(message.sender)} · Enter: отправить · Esc: отменить")
 
-	def reply_to_last(self):
-		messages = self.messages.get(self.chatId, {})
-		if self.chatId is None or not messages:
-			self.set_status("Нет сообщений для ответа: откройте чат и дождитесь истории")
+	def reply_to_message(self):
+		message = self.action_message()
+		if message is None:
+			self.set_status("Сообщение для ответа недоступно")
 			return
-		message = max(messages.values(), key=lambda item: item.timestamp)
 		self.set_reply_target(message)
 
 	def open_edit_mode(self):
-		"""Alt+E: начать редактирование последнего своего сообщения открытого чата.
+		"""Alt+E: начать редактирование своего сообщения открытого чата.
 
 		Текст сообщения копируется в композер и включается режим редактирования;
 		Enter сохранит изменения, Esc отменит и вернёт прежний черновик.
@@ -79,11 +78,10 @@ class CComposer:
 		if self.chatId is None:
 			self.set_status("Сначала откройте чат")
 			return
-		messages = self.messages.get(self.chatId, {})
-		if not messages:
-			self.set_status("Нет сообщений для редактирования")
+		message = self.action_message()
+		if message is None:
+			self.set_status("Сообщение для редактирования недоступно")
 			return
-		message = max(messages.values(), key=lambda item: item.timestamp)
 		if message.sender != "Вы":
 			self.set_status("Редактировать можно только своё сообщение")
 			return
@@ -94,11 +92,12 @@ class CComposer:
 		self.bEditing = True
 		self.editChatId = message.chatId
 		self.editMessageId = message.id
+		self.focus_composer()
 		self.app.invalidate()
 		self.set_status("Редактирование: Enter — сохранить · Esc — отменить")
 
 	async def edit_current_message(self):
-		"""Enter в режиме редактирования: сохранить изменения последнего своего сообщения."""
+		"""Enter в режиме редактирования: сохранить изменения своего сообщения."""
 		chatId = self.editChatId
 		messageId = self.editMessageId
 		sText = self.composer.text
@@ -274,24 +273,8 @@ class CComposer:
 		# иначе раскладка уходит за верхний край терминала.
 		return self.spare_rows() >= 5
 
-	def composer_title_visible(self):
-		return self.nLayoutMode != 2 and self.spare_rows() >= 1
-
-	def composer_title_fragments(self):
-		"""Заголовок поля ввода: «Сообщение», линия и подсказки клавиш справа.
-
-		Поле ввода лежит на переписке с «заливкой» по бокам (2 колонки)
-		и снизу (1 строка), поэтому линия-заполнитель считается от ширины
-		правой колонки за вычетом подложки и рамок панели.
-		"""
-		nColumns = self.app.output.get_size().columns
-		nContent = max(1, nColumns - max(8, nColumns // 5) - 6)
-		sTitle = self.focus_marker(self.composer) + "Сообщение "
-		sHint = " Enter: отправить · Esc+Enter: новая строка"
-		nFill = nContent - len(sTitle) - len(sHint)
-		if nFill < 2:
-			return [("", sTitle), ("", "─" * max(0, nContent - len(sTitle)))]
-		return [("", sTitle), ("", "─" * nFill), ("", sHint)]
+	def composer_rail_style(self):
+		return "class:composer.rail.focus" if self.app.layout.has_focus(self.composer) else "class:composer.rail"
 
 	def attachment_text(self):
 		items = self.attachmentDrafts.get(self.chatId, [])

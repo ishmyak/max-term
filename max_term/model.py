@@ -17,6 +17,7 @@ class CChat:
 	id: int
 	title: str
 	nContactId: int | None = None
+	bChannel: bool = False
 
 
 @dataclass
@@ -229,11 +230,13 @@ def file_marker(file):
 	return f"[📎 {sName} ({sSize}) · F2]" if sSize else f"[📎 {sName} · F2]"
 
 
-def format_message(message):
+def format_message(message, *, show_sender=True):
 	sTime = datetime.fromtimestamp(message.timestamp / 1000).strftime("%H:%M") if message.timestamp else "--:--"
 	sImages = " ".join(f"[{'Видео' if image.kind == 'video' else 'Картинка'} {nIndex + 1} · F2]" for nIndex, image in enumerate(message.images))
 	sFiles = " ".join(file_marker(item) for item in message.files)
 	sBody = " ".join(part for part in (safe_text(message.text), sImages, sFiles) if part)
+	if not show_sender:
+		return f"{sTime} {sBody}"
 	return f"{sTime} {safe_text(message.sender) or 'Неизвестный отправитель'}: {sBody}"
 
 

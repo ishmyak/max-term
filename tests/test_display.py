@@ -23,6 +23,63 @@ class CDisplayTests(unittest.IsolatedAsyncioTestCase):
 			await asyncio.sleep(0.005)
 		self.fail("Terminal did not repaint or process input")
 
+	async def test_long_chat_title_scrolls_and_stops_in_reduce_motion(self):
+		with create_pipe_input() as input, patch("max_term.tui_sidebar.SIDEBAR_TITLE_SCROLL_SECONDS", .04):
+			backend = CDemoBackend()
+			backend.chats[0].title = "Длинное название чата с окончанием"
+			output = CScreenOutput()
+			output.nColumns = 160
+			terminal = CTerminal(backend, "test", input=input, output=output)
+			task = asyncio.create_task(terminal.run())
+
+			def title_row():
+				return "".join(text for _, text, *_ in terminal.chat_fragments()).splitlines()[0]
+
+			try:
+				await self.wait_until(lambda: 1 in terminal.ready and terminal.nSidebarTitleOffset > 0)
+				first = title_row()
+				self.assertLessEqual(get_cwidth(first), 26)  # 24 ячейки имени и две для маркера.
+				await self.wait_until(lambda: title_row() != first)
+				input.send_text("\x1b[23~")
+				await self.wait_until(lambda: terminal.bReduceMotion and terminal.nSidebarTitleOffset == 0)
+				self.assertTrue(title_row().endswith("…"))
+				self.assertIn("окончанием", terminal.chats[1].title)
+			finally:
+				input.send_text("\x11")
+				await asyncio.wait_for(task, 2)
+
+	async def test_compact_history_indents_visible_rows_without_changing_source_or_reaction_click(self):
+		with create_pipe_input() as input:
+			backend = CDemoBackend()
+			message = CMessage("1", 1, "Иван", "Начало " + "длинное слово " * 5 + "\nПродолжение",
+				reactions={"👍": 2})
+			backend.messages = [message]
+			output = CScreenOutput()
+			output.nColumns = 60
+			terminal = CTerminal(backend, "test", input=input, output=output)
+			terminal.nLayoutMode = 2
+			terminal.bChromeVisible = False
+			task = asyncio.create_task(terminal.run())
+			try:
+				await self.wait_until(lambda: 1 in terminal.ready and terminal.history.window.render_info is not None
+					and (2, 0) in terminal.history.window.render_info._rowcol_to_yx)
+				positions = terminal.history.window.render_info._rowcol_to_yx
+				yStart, xStart = positions[0, 0]
+				firstWrap = min(x for (row, _), (y, x) in positions.items() if row == 0 and y == yStart + 1)
+				self.assertEqual(firstWrap, xStart + 6)
+				self.assertEqual(positions[1, 0][1], xStart + 6)
+				y, x = positions[2, 0]
+				self.assertEqual(x, xStart + 6)
+				self.assertEqual(terminal.history.text, format_message(message) + "\n👍 2")
+
+				input.send_text(f"\x1b[<0;{x + 1};{y + 1}M\x1b[<0;{x + 1};{y + 1}m")
+				await self.wait_until(lambda: message.ownReaction == "👍")
+				terminal.toggle_layout_mode()
+				await self.wait_until(lambda: terminal.history.window.render_info._rowcol_to_yx.get((1, 0), (0, -1))[1] == xStart)
+			finally:
+				input.send_text("\x11")
+				await asyncio.wait_for(task, 2)
+
 	async def test_raw_terminal_width_source_copy_and_mouse_mapping_after_emoji(self):
 		sSource = "⚠️ главные правила ❤️ телефон 👍🏽 🇷🇺 1️⃣"
 		sDisplay = "⚠ главные правила ❤ телефон 👍 RU 1"
@@ -72,7 +129,12 @@ class CDisplayTests(unittest.IsolatedAsyncioTestCase):
 				await self.wait_until(lambda: terminal.history.control.onImageClick.call_count > nCalls and terminal.app.render_counter > nRender and current_snapshot())
 			try:
 				await self.wait_until(lambda: 1 in terminal.ready and sDisplay in stream.getvalue())
-				self.assertIn("--:-- Иван❤: " + sDisplay, stream.getvalue())
+				screen = terminal.app.renderer.last_rendered_screen
+				row = next(row for row in screen.data_buffer.values()
+					if any("class:history.time" in cell.style.split() for cell in row.values()))
+				self.assertIn("--:-- Иван❤: " + sDisplay,
+					"".join(row[column].char for column in range(dimensions[0].columns)))
+				self.assertTrue(any("class:history.author" in cell.style.split() for cell in row.values()))
 				self.assertEqual(get_cwidth("--:-- Иван❤: " + sDisplay), wcswidth("--:-- Иван❤: " + sDisplay))
 				self.assertIn(sFormatted, terminal.history.text)
 				terminal.history.buffer.cursor_position = 0

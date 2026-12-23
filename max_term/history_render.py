@@ -33,9 +33,13 @@ class CHistoryLayout:
 	pinnedRanges: list = field(default_factory=list)
 	shareRanges: list = field(default_factory=list)
 	searchRanges: list = field(default_factory=list)
+	metaRanges: list = field(default_factory=list)
+	messageRanges: dict = field(default_factory=dict)
+	messageRows: set = field(default_factory=set)
+	indentedRows: set = field(default_factory=set)
 
 
-def build_history(messages, column_width, bThumbnails, bLoading=False, nThumbnailWidth=0, reactionSelector=None, sSearch=""):
+def build_history(messages, column_width, bThumbnails, bLoading=False, nThumbnailWidth=0, reactionSelector=None, sSearch="", bChannel=False):
 	"""Построить layout истории.
 
 	messages — итерируемые CMessage в хронологическом порядке.
@@ -50,6 +54,7 @@ def build_history(messages, column_width, bThumbnails, bLoading=False, nThumbnai
 	layout = CHistoryLayout("")
 	lines = []
 	nOffset = 0
+	nEmbeddedRows = 0
 	lastDay = None
 	for message in messages:
 		day = datetime.fromtimestamp(message.timestamp / 1000).date() if message.timestamp else None
@@ -64,6 +69,7 @@ def build_history(messages, column_width, bThumbnails, bLoading=False, nThumbnai
 			lines.extend([sDate, ""])
 			nOffset += len(sDate) + 2
 			lastDay = day
+		nMessageStart = nOffset
 		if message.reply is not None:
 			sReply = "↩ " + single_line(message.reply.sender) + ": " + single_line(message.reply.text)
 			sReply = sReply[:200]
@@ -71,9 +77,14 @@ def build_history(messages, column_width, bThumbnails, bLoading=False, nThumbnai
 			layout.replyLineRanges.append((nOffset, nOffset + len(sReply), message.chatId, message.id))
 			nOffset += len(sReply) + 1
 		sSender = single_line(message.sender) or "Неизвестный отправитель"
-		sLine = format_message(replace(message, sender=sSender, images=[] if bThumbnails else message.images))
-		nSenderEnd = 6 + len(sSender) + 1
-		layout.senderRanges.append((nOffset + 6, nOffset + nSenderEnd, message.chatId, message.id))
+		bShowSender = not (bChannel and sSender in ("Неизвестный отправитель", "?"))
+		sLine = format_message(replace(message, sender=sSender, images=[] if bThumbnails else message.images),
+			show_sender=bShowSender)
+		nSenderEnd = 6 + len(sSender) + 1 if bShowSender else 5
+		layout.metaRanges.append((nOffset, nOffset + 5, " class:history.time"))
+		if bShowSender:
+			layout.metaRanges.append((nOffset + 6, nOffset + nSenderEnd, " class:history.author"))
+		layout.senderRanges.append((nOffset + (6 if bShowSender else 0), nOffset + nSenderEnd, message.chatId, message.id))
 		if sSearch and sLine:
 			sLower = sLine.lower()
 			nFrom = 0
@@ -117,7 +128,12 @@ def build_history(messages, column_width, bThumbnails, bLoading=False, nThumbnai
 			for sMarker, file in zip(fileMarkers, message.files):
 				layout.fileRanges.append((nStart, nStart + len(sMarker), file))
 				nStart += len(sMarker) + 1
+		nRow = len(lines) + nEmbeddedRows
+		nContinuationRows = sLine.count("\n")
+		layout.messageRows.add(nRow)
+		layout.indentedRows.update(range(nRow + 1, nRow + 1 + nContinuationRows))
 		lines.append(sLine)
+		nEmbeddedRows += nContinuationRows
 		nOffset += len(sLine) + 1
 		for nPinnedId in message.pins:
 			# Ссылка на закреплённое сообщение вместо служебного [CONTROL]:
@@ -165,7 +181,9 @@ def build_history(messages, column_width, bThumbnails, bLoading=False, nThumbnai
 		if items:
 			labels = [single_line(reaction_key(sReaction)) + " " + str(nCount) for sReaction, nCount in items]
 			sReactions = " ".join(labels)
+			layout.indentedRows.add(len(lines) + nEmbeddedRows)
 			lines.append(sReactions)
+			layout.metaRanges.append((nOffset, nOffset + len(sReactions), " class:history.reactions"))
 			nStart = nOffset
 			for (sReaction, nCount), sLabel in zip(items, labels):
 				layout.reactionRanges.append((nStart, nStart + len(sLabel), message.chatId, message.id, sReaction))
@@ -173,6 +191,7 @@ def build_history(messages, column_width, bThumbnails, bLoading=False, nThumbnai
 					layout.ownReactionRanges.append((nStart, nStart + len(sLabel)))
 				nStart += len(sLabel) + 1
 			nOffset += len(sReactions) + 1
+		layout.messageRanges[message.chatId, message.id] = (nMessageStart, nOffset - 1)
 	sText = "\n".join(lines)
 	if not sText:
 		sText = ("Загрузка сообщений… нажмите F4, если история задержится"

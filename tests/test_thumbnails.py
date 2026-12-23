@@ -78,6 +78,16 @@ class CThumbnailTests(unittest.IsolatedAsyncioTestCase):
 		self.assertFalse(self.renderer.pending)
 		self.assertEqual(self.commands(), "")
 
+	async def test_popup_only_hides_intersecting_thumbnails(self):
+		await self.renderer.prepare(self.image)
+		self.renderer.render(self.window, self.document, self.rows, obscured_regions=[(5, 5, 20, 10)])
+		self.assertTrue(self.renderer.displayed)
+		self.renderer.clear()
+		self.renderer.render(self.window, self.document, self.rows, obscured_regions=[(5, 4, 20, 10)])
+		self.assertFalse(self.renderer.displayed)
+		self.renderer.render(self.window, self.document, self.rows)
+		self.assertTrue(self.renderer.displayed)
+
 	async def test_failed_load_is_logged_and_marked_without_crashing_render(self):
 		self.load = AsyncMock(side_effect=RuntimeError("HTTP 502"))
 		self.renderer = CThumbnailRenderer(self.app, self.load)

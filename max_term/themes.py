@@ -94,21 +94,21 @@ def theme_style(name, mode="dark"):
 	error = role("ErrorColor")
 
 	# Поверхности интерфейса: роли темы и их смеси. Рецепты подобраны так,
-	# чтобы ключевые зоны различались (по hex) во всех темах OpenCode
-	# (9 тем × dark/light), а для темы по умолчанию (opencode, dark) оставались
-	# различимы и в ANSI256-палитре (главные панели + диалоги). mix(A, B, w) —
+	# чтобы сайдбар, переписка, композер и диалоги различались и в ANSI256.
+	# Футер продолжает фон истории. mix(A, B, w) —
 	# доля w цвета A и (1-w) цвета B.
-	history = mix(border, background, 0.15)
-	sidebar = mix(darker, secondary, 0.85)
+	history = mix(background, darker, 0.28)
+	sidebar = mix(secondary, history, 0.58)
 	header = mix(border, darker, 0.4)
-	composer = mix(border, secondary, 0.9)
-	footer = mix(border, background, 0.65)
-	picker = mix(background, darker, 0.75)
+	composer = mix(border, sidebar, 0.57)
+	footer = history
+	picker = mix(background, border, 0.25)
 	field = mix(background, darker, 0.15)
 	status = mix(background, secondary, 0.45)
 	key = mix(background, secondary, 0.3)
 	online = mix(background, success, 0.8)
 	selection = focused
+	chatSelection = mix(focused, sidebar, 0.24)
 	reaction = mix(focused, background)
 	thumb = mix(muted, border, 0.45)
 
@@ -118,9 +118,18 @@ def theme_style(name, mode="dark"):
 	return Style.from_dict({
 		"header": f"bg:{header} {readable_color(text, header, text)} bold",
 		"sidebar": f"bg:{sidebar} {readable_color(text, sidebar, text)}",
+		"sidebar.title": "bold",
 		"field": f"bg:{field} {readable_color(text, field, text)}",
 		"history": f"bg:{history} {readable_color(text, history, text)}",
+		"history.time": readable_color(mix(muted, text, 0.7), history, text),
+		"history.selected": f"bg:{chatSelection}",
+		"history.author": f"{on(history, text)} bold",
+		"history.reactions": readable_color(mix(muted, text, 0.7), history, text),
+		"conversation.title": f"{on(history, text)} bold",
 		"composer": f"bg:{composer} {readable_color(text, composer, text)}",
+		"composer.placeholder": on(composer, muted),
+		"composer.rail": f"bg:{borderDim}",
+		"composer.rail.focus": f"bg:{accent}",
 		"panel.title": f"bg:{header} {readable_color(accent, header, text, 3.0)} bold",
 		"status": f"bg:{status} {readable_color(text, status, text)}",
 		"footer": f"bg:{footer} {readable_color(text, footer, text)}",
@@ -133,7 +142,8 @@ def theme_style(name, mode="dark"):
 		"status.unread": readable_color(success, status, text),
 		"chat.current": f"{readable_color(accent, sidebar, text)} bold",
 		"chat.highlight": f"bg:{selection} {readable_color(text, selection, text)} bold",
-		"chat.preview": readable_color(muted, sidebar, text),
+		"chat.selected": f"bg:{chatSelection} {on(chatSelection, text)}",
+		"chat.selected.mark": f"bg:{chatSelection} {on(chatSelection, accent)}",
 		"chat.online": readable_color(success, sidebar, text),
 		"chat.offline": readable_color(text, sidebar, text),
 		"group.header": f"{readable_color(muted, sidebar, text)} italic",

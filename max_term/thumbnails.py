@@ -111,7 +111,7 @@ class CThumbnailRenderer:
 		dCellWidth, dCellHeight = cell or self.cell_size()
 		return max(1, min(THUMBNAIL_COLUMNS, math.ceil(nWidth * 2 * dCellHeight / (nHeight * dCellWidth))))
 
-	def render(self, window, document, rows, bObscured=False):
+	def render(self, window, document, rows, bObscured=False, *, obscured_regions=()):
 		info = window.render_info
 		if bObscured or self.app.is_done or info is None or window not in self.app.layout.visible_windows:
 			return
@@ -122,6 +122,10 @@ class CThumbnailRenderer:
 			second = info._rowcol_to_yx.get((nRow + 1, nColumn))
 			nColumns = self.columns(image, (dCellWidth, dCellHeight))
 			if first is None or second != (first[0] + 1, first[1]) or info.window_width - nColumn < nColumns:
+				continue
+			nY, nX = first
+			if any(nX < right and nX + nColumns > left and nY < bottom and nY + 2 > top
+					for left, top, right, bottom in obscured_regions):
 				continue
 			if image.url not in self.images:
 				# Не грузим одновременно больше двух миниатюр и не запускаем загрузку
