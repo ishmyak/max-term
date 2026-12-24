@@ -127,7 +127,6 @@ def theme_style(name, mode="dark"):
 		"history.reactions": readable_color(mix(muted, text, 0.7), history, text),
 		"conversation.title": f"{on(history, text)} bold",
 		"composer": f"bg:{composer} {readable_color(text, composer, text)}",
-		"composer.placeholder": on(composer, muted),
 		"composer.rail": f"bg:{borderDim}",
 		"composer.rail.focus": f"bg:{accent}",
 		"panel.title": f"bg:{header} {readable_color(accent, header, text, 3.0)} bold",

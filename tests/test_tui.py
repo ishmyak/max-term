@@ -533,11 +533,11 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 	async def test_composer_grows_with_text_up_to_half_window_and_back(self):
 		oWindow = self.terminal.composer.window
 		nHalf = self.terminal.app.output.get_size().rows // 2
-		# Пустое поле — минимум (одна строка), не растягивается.
+		# Пустое поле — минимум (две строки), не растягивается.
 		oDim = oWindow.preferred_height(100, 24)
-		self.assertEqual(oDim.min, 1)
-		self.assertEqual(oDim.preferred, 1)
-		self.assertEqual(oDim.max, 1)
+		self.assertEqual(oDim.min, 2)
+		self.assertEqual(oDim.preferred, 2)
+		self.assertEqual(oDim.max, 2)
 		# Рост по мере набора: preferred следует за числом строк контента.
 		self.terminal.composer.buffer.text = "первая\nвторая\nтретья"
 		oDim = oWindow.preferred_height(100, 24)
@@ -552,8 +552,8 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		# высота сжимается обратно к минимуму.
 		self.terminal.composer.buffer.reset()
 		oDim = oWindow.preferred_height(100, 24)
-		self.assertEqual(oDim.preferred, 1)
-		self.assertEqual(oDim.max, 1)
+		self.assertEqual(oDim.preferred, 2)
+		self.assertEqual(oDim.max, 2)
 
 	async def test_composer_height_limit_follows_terminal_resize(self):
 		oWindow = self.terminal.composer.window
@@ -2707,6 +2707,13 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 				footer = next(position for window, position in positions.items()
 					if getattr(window.content, "text", None) == terminal.visible_footer_fragments)
 				composer = positions[terminal.composer.window]
+				history = positions[terminal.history.window]
+				self.assertEqual(composer.ypos, history.ypos + history.height + 2)
+				self.assertTrue(all(cell.char == " " for cell in
+					rows[composer.ypos - 2][history.xpos:history.xpos + history.width]))
+				self.assertEqual(screen.get_cursor_position(terminal.composer.window).y, composer.ypos)
+				self.assertTrue(all(cell.char == " " and "class:composer" in cell.style.split()
+					for cell in rows[composer.ypos - 1][composer.xpos:composer.xpos + composer.width]))
 				self.assertEqual(footer.xpos, terminal.sidebar_width() + 1)
 				self.assertEqual(footer.width, terminal.conversation_width())
 				self.assertGreater(footer.ypos, composer.ypos)
@@ -3141,7 +3148,7 @@ class CScreenTests(unittest.IsolatedAsyncioTestCase):
 				await wait_until(lambda: 1 in terminal.ready and terminal.history.window.render_info is not None)
 				nHeight = terminal.history.window.render_info.window_height
 				self.assertEqual(terminal.composer.text, "")
-				self.assertIn("Напишите сообщение…", screen_text())
+				self.assertNotIn("Напишите сообщение…", screen_text())
 				terminal.composer.text = "Черновик"
 				self.assertEqual(screen_text().splitlines()[0].strip(), "")
 				self.assertIn("F2: вложения", screen_text())

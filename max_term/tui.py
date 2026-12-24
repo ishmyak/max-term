@@ -137,7 +137,6 @@ from prompt_toolkit.layout import ConditionalContainer, Dimension, Float, FloatC
 from prompt_toolkit.layout.containers import ScrollOffsets
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.layout.layout import walk
-from prompt_toolkit.layout.processors import AfterInput, ConditionalProcessor
 from prompt_toolkit.mouse_events import MouseButton, MouseEventType
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.styles import DynamicStyle, Style, merge_styles
@@ -295,11 +294,8 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 			# рендере, поэтому лимит следует за размером терминала.
 			# dont_extend_height: иначе свободное место окна распределялось бы
 			# по максимуму (до половины) даже при пустом поле.
-			height=lambda: Dimension(min=1, max=max(1, self.app.output.get_size().rows // 2)),
-			dont_extend_height=True, multiline=True, wrap_lines=True, focus_on_click=True,
-			input_processors=[ConditionalProcessor(AfterInput("Напишите сообщение…", style="class:composer.placeholder"),
-				filter=Condition(lambda: not (self.composer.text or self.bEditing or self.bCreateGroup
-					or self.bJoinGroup or self.bScheduleMode)))])
+			height=self.composer_dimensions,
+			dont_extend_height=True, multiline=True, wrap_lines=True, focus_on_click=True)
 		self.composer.buffer.on_text_changed += self.composer_text_changed
 		self.filePath = TextArea(height=1, multiline=False, prompt="Файл: ",
 			completer=PathCompleter(expanduser=True), style="class:field")
@@ -480,6 +476,7 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 			HSplit([
 				ConditionalContainer(Window(FormattedTextControl(self.reply_banner_text), height=1, style="class:reply.banner"),
 					filter=Condition(lambda: self.replyTarget is not None)),
+				Window(height=1),
 				self.composer,
 				ConditionalContainer(self.emojiWindow, filter=Condition(self.emoji_visible)),
 			]),
@@ -520,6 +517,7 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 					FloatContainer(content=self.history, floats=[self.newMessagesFloat]),
 					ConditionalContainer(Window(FormattedTextControl(self.attachment_text), height=1),
 						filter=Condition(lambda: bool(self.attachmentDrafts.get(self.chatId)))),
+					Window(height=1),
 					composerPanel,
 					conversationFooter,
 				]),
@@ -1231,11 +1229,15 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 	def footer_height(self):
 		return 1 + sum(fragment[1] == "\n" for fragment in self.visible_footer_fragments())
 
+	def composer_dimensions(self):
+		nMax = max(1, self.app.output.get_size().rows // 2)
+		return Dimension(min=min(2, nMax), max=nMax)
+
 	def spare_rows(self):
 		# Отступы и строки поля ввода, заголовка, статуса и палитры.
 		nDraftRows = bool(self.replyTarget) + bool(self.attachmentDrafts.get(self.chatId))
 		nFooterRows = self.footer_height() if self.bChromeVisible else 0
-		return self.app.output.get_size().rows - nFooterRows - 6 - nDraftRows
+		return self.app.output.get_size().rows - nFooterRows - 7 - self.composer_dimensions().min - nDraftRows
 
 	def status_visible(self):
 		return self.spare_rows() >= 2
