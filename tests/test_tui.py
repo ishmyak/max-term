@@ -11,6 +11,7 @@ from io import StringIO
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from prompt_toolkit.cursor_shapes import CursorShape
 from prompt_toolkit.data_structures import Point, Size
 from prompt_toolkit.application.current import set_app
 from prompt_toolkit.input import DummyInput, create_pipe_input
@@ -72,7 +73,10 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		await terminal.open_chat(1)
 		selected = CMessage("choice", 1, "Вы", "Строка\nПродолжение", 1000)
 		await terminal.receive(selected)
-		self.assertTrue(terminal.click_history(terminal.history.text.index("Продолжение")))
+		nIndex = terminal.history.text.index("Продолжение")
+		self.assertFalse(terminal.click_history(nIndex))
+		self.assertIsNone(terminal.selectedMessage)
+		self.assertTrue(terminal.click_history(nIndex, bSelect=True))
 		await terminal.receive(CMessage("incoming", 1, "Иван", "Новое", 2000))
 		terminal.reply_to_message()
 		self.assertEqual(terminal.replyTarget.id, "choice")
@@ -529,6 +533,37 @@ class CTerminalTests(unittest.IsolatedAsyncioTestCase):
 		self.assertNotEqual(backgrounds["status"], backgrounds["footer"])
 		self.assertNotEqual(backgrounds["footer.key"], backgrounds["footer"])
 		self.assertNotEqual(backgrounds["footer.online"], backgrounds["footer"])
+
+	async def test_composer_cursor_blinks_with_focus_even_in_reduce_motion_mode(self):
+		with create_pipe_input() as input:
+			stream = StringIO()
+			output = Vt100_Output(stream, CScreenOutput().get_size, term="xterm-256color", enable_cpr=False)
+			terminal = CTerminal(CDemoBackend(), "test", input=input, output=output)
+			terminal.bReduceMotion = True
+			task = asyncio.create_task(terminal.run())
+
+			async def wait_until(predicate):
+				for _ in range(150):
+					if predicate():
+						return
+					await asyncio.sleep(.01)
+				self.fail("Не удалось дождаться смены видимости курсора")
+
+			try:
+				await wait_until(lambda: 1 in terminal.ready)
+				self.assertTrue(terminal.app.layout.has_focus(terminal.composer))
+				self.assertEqual(terminal.app.cursor.get_cursor_shape(terminal.app), CursorShape.BLOCK)
+				await wait_until(lambda: terminal.bComposerCursorHidden and stream.getvalue().endswith("\x1b[?25l"))
+				await wait_until(lambda: not terminal.bComposerCursorHidden and stream.getvalue().endswith("\x1b[?25h"))
+				self.assertIn("\x1b[2 q", stream.getvalue())
+				self.assertIn("\x1b[?25l", stream.getvalue())
+				self.assertIn("\x1b[?25h", stream.getvalue())
+				input.send_text("\t")
+				await wait_until(lambda: terminal.app.layout.has_focus(terminal.chatWindow))
+				self.assertFalse(terminal.bComposerCursorHidden)
+			finally:
+				input.send_text("\x11")
+				await asyncio.wait_for(task, 2)
 
 	async def test_composer_grows_with_text_up_to_half_window_and_back(self):
 		oWindow = self.terminal.composer.window

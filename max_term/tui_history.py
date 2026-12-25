@@ -9,7 +9,7 @@ from prompt_toolkit.layout.controls import BufferControl
 from prompt_toolkit.layout.layout import walk
 from prompt_toolkit.layout.margins import Margin
 from prompt_toolkit.layout.processors import Processor, Transformation
-from prompt_toolkit.mouse_events import MouseButton, MouseEventType
+from prompt_toolkit.mouse_events import MouseButton, MouseEventType, MouseModifier
 
 from .history_render import build_history
 from .model import CChat, single_line
@@ -115,7 +115,7 @@ class CImageHistoryControl(BufferControl):
 			bClick = not self.bDragged and self.nMouseDownIndex in (None, nIndex)
 			self.nMouseDownIndex = None
 			self.bDragged = False
-			if bClick and self.onImageClick(nIndex):
+			if bClick and self.onImageClick(nIndex, MouseModifier.CONTROL in event.modifiers):
 				return None
 		return super().mouse_handler(event)
 
@@ -316,7 +316,9 @@ class CHistory:
 		self.app.invalidate()
 		return None
 
-	def click_history(self, nIndex):
+	def click_history(self, nIndex, bSelect=False):
+		if bSelect:
+			return self.select_history_message(nIndex)
 		for nStart, nEnd, chatId, messageId in self.senderRanges:
 			if nStart <= nIndex < nEnd:
 				key = (chatId, messageId)
@@ -351,7 +353,7 @@ class CHistory:
 			if nStart <= nIndex < nEnd:
 				self.spawn(self.open_attachment(file))
 				return True
-		return self.click_history_image(nIndex) or self.select_history_message(nIndex)
+		return self.click_history_image(nIndex)
 
 	def select_history_message(self, nIndex):
 		for key, (nStart, nEnd) in self.historyMessageRanges.items():

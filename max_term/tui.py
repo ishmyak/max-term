@@ -131,6 +131,7 @@ HELP_ROWS = (
 from prompt_toolkit.application import Application
 from prompt_toolkit.clipboard import ClipboardData
 from prompt_toolkit.completion import PathCompleter
+from prompt_toolkit.cursor_shapes import CursorShape
 from prompt_toolkit.data_structures import Point
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.layout import ConditionalContainer, Dimension, Float, FloatContainer, HSplit, Layout, VSplit, Window
@@ -287,6 +288,7 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 		self.sStatus = "Загрузка чатов…"
 		self.sTransient = ""
 		self.transientTimer = None
+		self.bComposerCursorHidden = False
 		self.composer = TextArea(
 			# Поле ввода растёт по мере набора (preferred из числа строк контента)
 			# вплоть до половины высоты окна; после отправки буфер очищается и
@@ -296,6 +298,7 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 			# по максимуму (до половины) даже при пустом поле.
 			height=self.composer_dimensions,
 			dont_extend_height=True, multiline=True, wrap_lines=True, focus_on_click=True)
+		self.composer.window.always_hide_cursor = Condition(lambda: self.bComposerCursorHidden)
 		self.composer.buffer.on_text_changed += self.composer_text_changed
 		self.filePath = TextArea(height=1, multiline=False, prompt="Файл: ",
 			completer=PathCompleter(expanduser=True), style="class:field")
@@ -603,6 +606,7 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 		})
 		self.app = Application(layout=layout, key_bindings=self.key_bindings(), full_screen=True, mouse_support=True,
 			input=input, output=output, before_render=self.prepare_render, after_render=self.render_thumbnails,
+			cursor=CursorShape.BLOCK,
 			style=merge_styles([baseStyle, DynamicStyle(lambda: self.themeStyle)]))
 
 		if os.environ.get("KITTY_WINDOW_ID") and isinstance(self.app.output, Vt100_Output) and shutil.which("convert"):
@@ -1117,6 +1121,8 @@ class CTerminal(CSidebar, CHistory, CComposer, CTerminalTasks, CTerminalBindings
 			or self.deleteConfirmation is not None)
 
 	def prepare_render(self, app):
+		if not app.layout.has_focus(self.composer) or not self.bWindowFocused:
+			self.bComposerCursorHidden = False
 		self.focusSpeech.update(app, self.bWindowFocused)
 		if self.thumbnails:
 			self.thumbnails.clear()

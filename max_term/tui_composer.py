@@ -242,6 +242,7 @@ class CComposer:
 
 	def composer_text_changed(self, buffer):
 		"""Текст поля ввода изменился: кнопка [X] видна только при непустом тексте."""
+		self.bComposerCursorHidden = False
 		self.app.invalidate()
 
 	def clear_button_fragments(self):
